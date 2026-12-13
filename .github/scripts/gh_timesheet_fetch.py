@@ -200,6 +200,38 @@ def _months_back(now: datetime, count: int):
     return out
 
 
+def _content_only(months: dict) -> dict:
+    """Month snapshots with per-fetch timestamps stripped.
+
+    `fetched_at` is stamped fresh on every fetch even when the DokoKin content
+    is byte-identical, so it must not take part in the "unchanged → skip PATCH"
+    equality check. Everything else (summary + details) is content.
+    """
+    out = {}
+    for k, v in months.items():
+        out[k] = ({kk: vv for kk, vv in v.items() if kk != "fetched_at"}
+                  if isinstance(v, dict) else v)
+    return out
+
+
+def _merge_months(existing_months, fetched: dict, months_keep: int):
+    """Merge freshly fetched month snapshots into a COPY of the existing months
+    dict, then prune to the rolling `months_keep` window.
+
+    Returns ``(new_months, pruned_keys)``. The input is never mutated — callers
+    rely on the pristine pre-merge state for change detection. (Aliasing the
+    input and comparing after mutation made every run look "unchanged" and
+    froze the Gist between month rollovers; see KNOWLEDGE.md §3.41.)
+    """
+    months_obj = dict(existing_months) if isinstance(existing_months, dict) else {}
+    for k, v in (fetched or {}).items():
+        months_obj[k] = v
+    sorted_keys = sorted(months_obj.keys())
+    pruned = sorted_keys[:-months_keep] if len(sorted_keys) > months_keep else []
+    new_months = {k: months_obj[k] for k in sorted_keys[-months_keep:]}
+    return new_months, pruned
+
+
 def _fetch_month_snapshot(token: str, account: str, year: int, month: int, ts_id: int) -> tuple[dict | None, str]:
     if not ts_id:
         return None, f"  · {year}-{month:02d}: skipped (no ID found in list)"
@@ -335,32 +367,34 @@ def main():
     if not isinstance(existing, dict) or "months" not in existing:
         existing = {"months": {}, "account": account}
 
-    months_obj = existing.get("months") or {}
-    if not isinstance(months_obj, dict):
-        months_obj = {}
-
-    # Overwrite fetched keys (newer data wins), keep other keys untouched
-    for k, v in fetched.items():
-        months_obj[k] = v
-
-    # Prune to last `months_keep` keys (rolling window)
-    sorted_keys = sorted(months_obj.keys())
-    pruned = sorted_keys[-months_keep:]
-    if len(sorted_keys) > months_keep:
-        log(f"Pruning {len(sorted_keys) - months_keep} old months: "
-            f"{sorted_keys[:-months_keep]}")
-    new_months = {k: months_obj[k] for k in pruned}
-
-    # Skip PATCH if content is unchanged. `updated_at` is metadata only and should
-    # not force a write when month snapshots are identical.
-    old_months = existing.get("months") if isinstance(existing, dict) else None
-    old_account = existing.get("account") if isinstance(existing, dict) else None
+    # ── Capture PRE-MERGE state ─────────────────────────────────────────────
+    # This MUST happen before the merge below. The old code aliased
+    # `existing["months"]` (months_obj = existing.get("months")) and mutated it
+    # in place, then captured `old_months = existing.get("months")` afterwards —
+    # i.e. it compared the merged result against itself, which is always
+    # "equal". The skip therefore fired on every run and the Gist only ever
+    # updated on month rollovers (the one event that changes the key set):
+    # timesheet-history.json froze at 2026-12-01 → 2026-12-13 while daily
+    # fetches kept "succeeding", leaving the dashboard 12 days stale.
+    # See KNOWLEDGE.md §3.41.
+    old_months = existing.get("months")
+    old_months = dict(old_months) if isinstance(old_months, dict) else None
+    old_account = existing.get("account")
     try:
-        old_keep = int(existing.get("months_keep")) if isinstance(existing, dict) else None
+        old_keep = int(existing.get("months_keep"))
     except Exception:
         old_keep = None
+
+    new_months, pruned_keys = _merge_months(existing.get("months"), fetched, months_keep)
+    if pruned_keys:
+        log(f"Pruning {len(pruned_keys)} old months: {pruned_keys}")
+
+    # Skip PATCH if content is unchanged. `updated_at` is metadata only and should
+    # not force a write when month snapshots are identical. Per-fetch `fetched_at`
+    # timestamps are excluded too (_content_only) — identical DokoKin content
+    # re-fetched a day later must not look "changed", but real changes always write.
     if (isinstance(old_months, dict)
-            and old_months == new_months
+            and _content_only(old_months) == _content_only(new_months)
             and str(old_account or "") == str(account)
             and old_keep == months_keep):
         log("No month-level changes detected — skip Gist PATCH.")
