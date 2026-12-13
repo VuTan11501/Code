@@ -202,6 +202,26 @@ function lock() {
   document.getElementById('passphrase').focus();
 }
 
+// Undo any leftover iOS focus zoom. Safari magnifies the page when a focused
+// input's font-size is < 16px, and the scale can stick after the auth screen
+// is hidden (unlock) even once the keyboard is gone. Rewriting the viewport
+// meta forces iOS to re-apply initial-scale=1. No-op when the scale is
+// already 1 -- the normal case now that inputs are >=16px on touch devices
+// and the meta caps maximum-scale=1. See KNOWLEDGE.md 3.43.
+function resetViewportZoom() {
+  const vv = window.visualViewport;
+  if (!vv || vv.scale <= 1.01) return;
+  const meta = document.querySelector('meta[name="viewport"]');
+  if (meta) {
+    const full = meta.getAttribute('content');
+    meta.setAttribute('content', 'width=device-width, initial-scale=1.0');
+    requestAnimationFrame(() => meta.setAttribute('content', full));
+  }
+  window.scrollTo(0, 0);
+}
+// Keyboard dismissed (blur) is when a stuck zoom should be dropped.
+document.addEventListener('focusout', () => setTimeout(resetViewportZoom, 250));
+
 function showDashboard() {
   // If the user was bounced here from a protected page (e.g. suica.html),
   // honour the ?next= query param and redirect back after unlock. Accept
@@ -230,6 +250,12 @@ function showDashboard() {
   } catch (_) {}
   document.getElementById('authScreen').style.display = 'none';
   document.getElementById('dashboard').style.display = 'block';
+  // Release the passphrase field's focus/keyboard before swapping screens so
+  // iOS does not carry its focus-zoom into the dashboard, then undo any
+  // leftover zoom scale. (Also runs on silent session restore, where both
+  // calls are harmless no-ops.)
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  resetViewportZoom();
   // Tear down the boot splash now that the dashboard is on screen.
   document.documentElement.classList.remove('booting-session');
   // Honour the URL hash on reload so users stay on the page they were

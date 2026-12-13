@@ -691,6 +691,18 @@ body.modal-open {
 .input::placeholder { color: var(--muted-foreground); }
 .input-sm { min-height: 32px; padding: 0.25rem 0.5rem; font-size: var(--fs-xs); width: auto; }
 
+/* iOS auto-zoom guard: Safari/PWA magnifies the page on focus when a form
+   control's font-size is < 16px (.input is 13px via --fs-sm; bare
+   select/textarea inherit the 14px body size). Force 16px on touch/small
+   screens so login + in-app inputs never trigger the zoom -- and so a
+   leftover zoomed scale cannot stick after unlock. !important is needed to
+   beat the many class-level font-sizes (.input, .ai-composer-input, ...).
+   See KNOWLEDGE.md 3.43. */
+@media (max-width: 768px), (pointer: coarse) {
+  .input, .input-sm, select, textarea, .select-trigger,
+  input:not([type="checkbox"]):not([type="radio"]) { font-size: 16px !important; }
+}
+
 /* â”€â”€â”€ SELECT (shadcn style) â”€â”€â”€ */
 select, .select-trigger {
   display: flex; align-items: center; width: 100%; height: 2.5rem;
