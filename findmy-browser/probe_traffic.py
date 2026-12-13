@@ -62,11 +62,12 @@ def main(argv=None) -> int:
     browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}")
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
-    # Prefer an existing icloud.com tab; else open Find My.
+    # Prefer an existing icloud.com tab; else open Find My. The response
+    # listener MUST be attached before navigation (else every sub-resource
+    # has already loaded — found by smoke run capturing 0 requests).
     page = next((p for p in ctx.pages if "icloud.com" in p.url), None)
     if page is None:
         page = ctx.new_page()
-        page.goto(keeper.FINDMY_URL, wait_until="domcontentloaded", timeout=60_000)
 
     capture_file = base / "state" / "fmip_capture.jsonl"
     captured: list = []
@@ -77,7 +78,7 @@ def main(argv=None) -> int:
             url = resp.url
         except Exception:
             return
-        if not any(k in url for k in ("fmip", "icloud.com")):
+        if not any(k in url for k in ("fmip", "icloud.com", "appleid.apple.com", "setup.icloud")):
             return
         key = (resp.request.method, url.split("?")[0])
         if key in seen:  # dedupe per-path; keep first occurrence + statuses
@@ -94,6 +95,9 @@ def main(argv=None) -> int:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     page.on("response", on_response)
+
+    if "icloud.com/find" not in page.url:
+        page.goto(keeper.FINDMY_URL, wait_until="domcontentloaded", timeout=60_000)
 
     deadline = time.time() + args.minutes * 60
     print(f"→ Đang bắt traffic trong {args.minutes} phút… (Ctrl+C để dừng sớm)")

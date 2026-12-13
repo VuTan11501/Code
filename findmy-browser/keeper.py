@@ -470,33 +470,40 @@ def cmd_setup(args) -> int:
     except LockHeld as e:
         print(f"✗ {e}")
         return 1
+    _install_signal_handlers()
     launched = None
-    if not cdp_ready():
-        launched = spawn_chrome(headed=True)
-    pw, browser, page = wait_for_session_page(base)
-    print("\n=== FindMy Keeper — đăng nhập ===")
-    print("1. Trong cửa sổ Chrome vừa mở, đăng nhập iCloud bằng PASSKEY")
-    print("   (Sign in with a passkey → Windows Hello).")
-    print("2. QUAN TRỌNG: tick 'Trust this browser' khi Apple hỏi.")
-    print("3. Script tự phát hiện khi đăng nhập xong — không cần bấm gì thêm.")
-    print("   (Chờ tối đa %ds…)\n" % args.wait)
-    deadline = time.time() + args.wait
-    last_log = 0.0
-    while time.time() < deadline:
-        if session_is_live(page):
-            print("✅ Phiên iCloud đã sẵn sàng (trusted web session).")
-            write_status("ready", base)
-            toast("FindMy Keeper", "Đăng nhập iCloud thành công — chạy 'keeper.py run' để bắt đầu poll.")
-            input("Nhấn Enter để đóng cửa sổ Chrome (profile vẫn được giữ)… ")
-            break
-        if time.time() - last_log > 15:
-            log.info("Waiting for sign-in…")
-            last_log = time.time()
-        time.sleep(5)
-    else:
-        print("⏰ Hết thời gian chờ — chưa thấy phiên iCloud. Chạy lại 'setup'.")
-    _teardown(pw, browser, launched)
-    release_lock(base)
+    pw = browser = None
+    try:
+        if not cdp_ready():
+            launched = spawn_chrome(headed=True)
+        pw, browser, page = wait_for_session_page(base)
+        print("\n=== FindMy Keeper — đăng nhập ===")
+        print("1. Trong cửa sổ Chrome vừa mở, đăng nhập iCloud bằng PASSKEY")
+        print("   (Sign in with a passkey → Windows Hello).")
+        print("2. QUAN TRỌNG: tick 'Trust this browser' khi Apple hỏi.")
+        print("3. Script tự phát hiện khi đăng nhập xong — không cần bấm gì thêm.")
+        print("   (Chờ tối đa %ds…)\n" % args.wait)
+        deadline = time.time() + args.wait
+        last_log = 0.0
+        while time.time() < deadline:
+            if session_is_live(page):
+                print("✅ Phiên iCloud đã sẵn sàng (trusted web session).")
+                write_status("ready", base)
+                toast("FindMy Keeper", "Đăng nhập iCloud thành công — chạy 'keeper.py run' để bắt đầu poll.")
+                input("Nhấn Enter để đóng cửa sổ Chrome (profile vẫn được giữ)… ")
+                break
+            if time.time() - last_log > 15:
+                log.info("Waiting for sign-in…")
+                last_log = time.time()
+            time.sleep(5)
+        else:
+            print("⏰ Hết thời gian chờ — chưa thấy phiên iCloud. Chạy lại 'setup'.")
+    except KeyboardInterrupt:
+        print("\nĐã dừng theo yêu cầu.")
+    finally:
+        if pw is not None:
+            _teardown(pw, browser, launched)
+        release_lock(base)
     return 0
 
 
@@ -513,19 +520,25 @@ def cmd_run(args) -> int:
 
     fmip = load_fmip_config(base)
     mapping = load_device_mapping(base)
+    _install_signal_handlers()  # early: covers the spawn/attach window too
     launched = None
-    if not cdp_ready():
-        launched = spawn_chrome(headed=False)
-    pw, browser, page = wait_for_session_page(base)
-
-    write_status("starting", base)
-    if not session_is_live(page):
-        log.warning("No live iCloud session — entering NEEDS_LOGIN wait.")
-        write_status("needs_login", base)
-        toast("FindMy Keeper", "Chưa có phiên iCloud — chạy 'keeper.py renew' (passkey).")
-
+    pw = browser = None
     interrupted = False
+    # EVERYTHING after lock acquisition lives inside this try: an interrupt
+    # during spawn/attach/toast must still run teardown + release the lock
+    # (found by smoke test 2026-12-13: Ctrl+Break during the pre-loop toast
+    # escaped cmd_run and leaked the lock + orphaned Chrome).
     try:
+        if not cdp_ready():
+            launched = spawn_chrome(headed=False)
+        pw, browser, page = wait_for_session_page(base)
+
+        write_status("starting", base)
+        if not session_is_live(page):
+            log.warning("No live iCloud session — entering NEEDS_LOGIN wait.")
+            write_status("needs_login", base)
+            toast("FindMy Keeper", "Chưa có phiên iCloud — chạy 'keeper.py renew' (passkey).")
+
         while True:
             now = datetime.now()
             if not session_is_live(page):
@@ -565,9 +578,36 @@ def cmd_run(args) -> int:
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        _teardown(pw, browser, launched, interrupted=interrupted)
+        if pw is not None:
+            _teardown(pw, browser, launched, interrupted=interrupted)
+        elif launched is not None and launched.poll() is None:
+            try:
+                launched.terminate()
+            except Exception:
+                pass
         release_lock(base)
     return 0
+
+
+def _install_signal_handlers() -> None:
+    """Map SIGTERM/SIGBREAK to KeyboardInterrupt so the finally/teardown
+    path runs on graceful stops (Ctrl+C already raises KeyboardInterrupt;
+    Ctrl+Break on Windows otherwise hard-kills with 0xC000013A, leaking the
+    lock and orphaning Chrome). NOTE: Task Scheduler 'End task' uses
+    TerminateProcess — nothing can intercept that; recovery then relies on
+    the stale-lock-steal + CDP-attach-reuse logic in acquire_lock/spawn."""
+    import signal as _signal
+
+    def _handler(signum, frame):  # noqa: ARG001
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(_signal, sig_name, None)
+        if sig is not None:
+            try:
+                _signal.signal(sig, _handler)
+            except (ValueError, OSError):
+                pass  # not main thread — handlers unavailable, loop still fine
 
 
 def _teardown(pw, browser, launched_proc, interrupted: bool = False) -> None:
