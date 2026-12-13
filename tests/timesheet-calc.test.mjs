@@ -119,3 +119,168 @@ describe('_lostYenFromTotals', () => {
     expect(yen).toBe(base + sunday + night);
   });
 });
+
+// ─── Working Time Change: side-aware suggestion (2026-12-06 regression) ────
+// The old flow suggested `checkout + lostMin` blindly, fabricating an 08:01
+// checkout for a shift that started at 18:00. These lock the new behaviour.
+
+describe('_wtcAnalyzeDay', () => {
+  let fn;
+  beforeAll(() => { fn = getFn('_wtcAnalyzeDay'); });
+
+  it('Dec-6 scenario: decomposes gap per side and suggests request-aligned punches', () => {
+    // OT request 18:00 → 03:15 (+1d); punches 21:46 → 03:01 (+1d)
+    const r = fn(
+      { in: '21:46', out: '03:01' },
+      { start: '18:00', end: '03:15' },
+    );
+    expect(r.inGap).toBe(226);   // 3:46 late in
+    expect(r.outGap).toBe(14);   // 0:14 early out
+    expect(r.side).toBe('both'); // both exceed the 5-min tolerance
+    expect(r.outCross).toBe(true);
+    expect(r.sugIn).toBe('18:00');
+    expect(r.sugOut).toBe('03:15');
+    expect(r.sugOutNextDay).toBe(true);
+  });
+
+  it('flags only the check-in side when checkout covers the request', () => {
+    const r = fn(
+      { in: '22:00', out: '03:20' },
+      { start: '18:00', end: '03:15' },
+    );
+    expect(r.inGap).toBe(240);
+    expect(r.outGap).toBe(0);
+    expect(r.side).toBe('in');
+    expect(r.sugIn).toBe('18:00');
+  });
+
+  it('flags only the check-out side when check-in covers the request', () => {
+    const r = fn(
+      { in: '17:50', out: '02:30' },
+      { start: '18:00', end: '03:15' },
+    );
+    expect(r.inGap).toBe(0);
+    expect(r.outGap).toBe(45);
+    expect(r.side).toBe('out');
+    expect(r.sugOut).toBe('03:15');
+    expect(r.sugOutNextDay).toBe(true);
+  });
+
+  it('side=none when punches within tolerance of the request', () => {
+    const r = fn(
+      { in: '18:02', out: '03:13' },
+      { start: '18:00', end: '03:15' },
+    );
+    expect(r.side).toBe('none');
+  });
+
+  it('handles a same-day request (no midnight crossing)', () => {
+    const r = fn(
+      { in: '18:00', out: '22:00' },
+      { start: '18:00', end: '23:00' },
+    );
+    expect(r.reqCross).toBe(false);
+    expect(r.outGap).toBe(60);
+    expect(r.side).toBe('out');
+    expect(r.sugOut).toBe('23:00');
+    expect(r.sugOutNextDay).toBe(false);
+  });
+
+  it('returns null without a usable request or without punches', () => {
+    expect(fn({ in: '21:46', out: '03:01' }, null)).toBeNull();
+    expect(fn({ in: '21:46', out: '03:01' }, { start: '', end: '' })).toBeNull();
+    expect(fn({ in: '', out: '' }, { start: '18:00', end: '03:15' })).toBeNull();
+  });
+});
+
+describe('_wtcFallbackSuggestion', () => {
+  let fn;
+  beforeAll(() => { fn = getFn('_wtcFallbackSuggestion'); });
+
+  it('extends a +1d punch into the next day correctly (old bug: 08:01 same-day)', () => {
+    // out 03:01 (+1d) + 5:00 lost → 08:01 of the NEXT day, not same-day
+    const r = fn({ in: '21:46', out: '03:01' }, { lostMin: 300 });
+    expect(r.time).toBe('08:01');
+    expect(r.nextDay).toBe(true);
+  });
+
+  it('stays same-day when the extension does not cross midnight', () => {
+    const r = fn({ in: '09:00', out: '17:00' }, { lostMin: 60 });
+    expect(r.time).toBe('18:00');
+    expect(r.nextDay).toBe(false);
+  });
+
+  it('rolls a late same-day punch into the next day', () => {
+    const r = fn({ in: '20:00', out: '23:30' }, { lostMin: 60 });
+    expect(r.time).toBe('00:30');
+    expect(r.nextDay).toBe(true);
+  });
+});
+
+describe('_wtcPreviewCalc', () => {
+  let fn;
+  beforeAll(() => { fn = getFn('_wtcPreviewCalc'); });
+
+  const base = {
+    originalIn: '21:46', originalInAbs: 21 * 60 + 46,
+    originalOutAbs: 3 * 60 + 1 + 1440,
+    breakMin: 60, recognizedMin: 4 * 60 + 15,
+    gapMin: 300, gapYen: 10549,
+  };
+
+  it('recomputes impact from the entered times (not the static gap)', () => {
+    const calc = fn(base, '18:00', '03:15', true);
+    // span 18:00→03:15+1d = 555 min, minus 60 break = 495 recognized
+    expect(calc.newRecognizedMin).toBe(495);
+    expect(calc.recoveredMin).toBe(495 - 255); // 240
+    expect(calc.estYen).toBe(Math.floor(10549 * 240 / 300));
+    expect(calc.startChanged).toBe(true);
+  });
+
+  it('keeps the original check-in when the field is left empty', () => {
+    const calc = fn(base, '', '03:15', true);
+    expect(calc.newInHhmm).toBe('21:46');
+    expect(calc.startChanged).toBe(false);
+    // span 21:46→03:15+1d = 329, minus break = 269 recognized
+    expect(calc.newRecognizedMin).toBe(269);
+  });
+
+  it('never estimates negative yen', () => {
+    const calc = fn(base, '22:00', '03:01', true);
+    expect(calc.recoveredMin).toBeLessThan(0);
+    expect(calc.estYen).toBe(0);
+  });
+});
+
+describe('validateWorkingTimeChange', () => {
+  let fn;
+  beforeAll(() => { fn = getFn('validateWorkingTimeChange'); });
+
+  const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+
+  it('rejects a checkout that lands before the check-in (the 08:01 bug class)', () => {
+    const { errors } = fn(daysAgo(1), '', '08:01', false, { originalInAbs: 18 * 60 });
+    expect(errors.join(' ')).toMatch(/after check-in/);
+  });
+
+  it('accepts a next-day checkout after a same-day check-in', () => {
+    const { errors } = fn(daysAgo(1), '', '03:15', true, { originalInAbs: 18 * 60 });
+    expect(errors).toHaveLength(0);
+  });
+
+  it('allows backdated fixes up to ~2 months with a warning (old rule blocked these)', () => {
+    const { errors, warnings } = fn(daysAgo(30), '', '03:15', true, { originalInAbs: 18 * 60 });
+    expect(errors).toHaveLength(0);
+    expect(warnings.join(' ')).toMatch(/Backdated/);
+  });
+
+  it('blocks dates far outside any payroll cycle', () => {
+    const { errors } = fn(daysAgo(100), '', '03:15', true, { originalInAbs: 18 * 60 });
+    expect(errors.join(' ')).toMatch(/2 months/);
+  });
+
+  it('rejects malformed times', () => {
+    expect(fn(daysAgo(1), '', '8:1', false, { originalInAbs: 0 }).errors.length).toBeGreaterThan(0);
+    expect(fn(daysAgo(1), '25:00', '03:15', true, { originalInAbs: 0 }).errors.length).toBeGreaterThan(0);
+  });
+});

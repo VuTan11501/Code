@@ -592,7 +592,7 @@ function _openLostOtSheet(date, details) {
 
   breakdownHtml += `
     <div style="margin-top:var(--sp-4);padding:var(--sp-3);background:var(--muted);border-radius:var(--radius-md);font-size:var(--fs-sm);color:var(--muted-foreground)">
-      💡 Khắc phục: vào DokoKin → 勤務時間変更 (Working time change) để sửa giờ ra trước payroll cutoff. Hoặc tạo lịch CO bù trong tab Schedule.
+      💡 Khắc phục: vào DokoKin → 勤務時間変更 (Working time change) để sửa giờ vào/ra cho khớp OT request trước payroll cutoff. Hoặc tạo lịch CO bù trong tab Schedule.
     </div>`;
 
   UIKit.openSheet({
@@ -606,15 +606,34 @@ function _openLostOtSheet(date, details) {
         variant: 'primary sm',
         close: true,
         onClick: () => {
-          const suggestion = _suggestWtcNewEndTime(d, parts);
-          openWorkingTimeChangeModal({
-            date,
-            originalEnd: d.out || '',
-            otRequest: d.otRequest || '',
-            gapMin: parts.lostMin,
-            gapYen: dayYen,
-            suggestedNewEnd: suggestion.time,
-            suggestedNextDay: suggestion.nextDay,
+          // Load the OT request record (start/end) for this date, decompose
+          // the gap per side, then open the modal with a comparison + a
+          // side-aware pre-fill. Fire-and-forget: errors surface as a toast.
+          _findOtRequestForDate(date).then(otReq => {
+            const analysis = _wtcAnalyzeDay(d, otReq);
+            let suggestion;
+            if (analysis) {
+              suggestion = (analysis.side === 'none')
+                // punches already cover the request — keep them as-is
+                ? { time: d.out || '', nextDay: !!analysis.outCross, in: d.in || '' }
+                : { time: analysis.sugOut, nextDay: analysis.sugOutNextDay, in: analysis.sugIn };
+            } else {
+              suggestion = _wtcFallbackSuggestion(d, parts);
+            }
+            openWorkingTimeChangeModal({
+              date,
+              day: d,
+              otRequest: d.otRequest || '',
+              otReq,
+              analysis,
+              gapMin: parts.lostMin,
+              gapYen: dayYen,
+              suggestedNewEnd: suggestion.time,
+              suggestedNewEndNextDay: suggestion.nextDay,
+              suggestedNewStart: suggestion.in || '',
+            });
+          }).catch(e => {
+            if (typeof toast === 'function') toast('⚠ ' + (e && e.message ? e.message : e), 'error');
           });
         },
       },
@@ -1018,43 +1037,210 @@ window.recalcTimesheet = recalcTimesheet;
 window.calcAndSaveTimesheetDraft = calcAndSaveTimesheetDraft;
 
 // ─── Working Time Change Modal ──────────────────────
+// Populated by openWorkingTimeChangeModal() from the lost-OT sheet's day row
+// + the OT request record. Shape:
 let _wtcState = {
-  date: null,           // YYYY-MM-DD
-  originalEnd: null,    // HH:mm
-  otRequest: null,      // HH:mm string (the requested OT span)
-  gapMin: null,         // minutes lost
-  gapYen: null,         // ¥ (floor-per-line, same formula as the sheet)
+  date: null,                // YYYY-MM-DD
+  originalIn: '',            // HH:mm punch-in (may be '')
+  originalInAbs: 0,          // punch-in in absolute minutes (day 00:00 basis)
+  originalEnd: '',           // HH:mm punch-out (may be '')
+  originalEndNextDay: false, // punch-out belongs to the next calendar day
+  originalOutAbs: 0,
+  breakMin: 0,
+  recognizedMin: 0,          // d.actualWorking in minutes
+  otRequest: '',             // HH:mm string (the requested OT span)
+  gapMin: 0,                 // minutes lost (from _calcLostForDay)
+  gapYen: 0,
+  analysis: null,            // _wtcAnalyzeDay() result, or null → fallback UI
 };
 
-// Suggest a new checkout time that fully covers the lost OT span:
-// originalEnd + lostMin, rolling into the next calendar day if needed.
-function _suggestWtcNewEndTime(d, parts) {
-  const originalEndMin = _hhmmToMin(d.out);
-  const suggestedMin = originalEndMin + parts.lostMin;
-  const DAY_MIN = 24 * 60;
-  const nextDay = suggestedMin >= DAY_MIN;
-  const normalizedMin = ((suggestedMin % DAY_MIN) + DAY_MIN) % DAY_MIN;
-  return { time: _minToHhmm(normalizedMin), nextDay };
+// ─── Working Time Change: gap analysis & side-aware suggestion ─────────────
+// The old flow suggested `original checkout + lostMin` — blindly adding ALL
+// lost minutes to the CHECKOUT side. When the gap actually sits on the
+// check-in side (2026-12-06: request 18:00→03:15+1d, punches 21:46→03:01+1d)
+// that suggestion fabricated hours nobody worked (08:01) — and with the day
+// flag computed from raw HH:MM, "08:01 same-day" landed BEFORE the shift even
+// started. The new flow decomposes the gap against the OT request's start/end,
+// pre-fills corrections on the side(s) that are short, and shows the user a
+// request-vs-record comparison. See KNOWLEDGE.md §3.42.
+
+const WTC_DAY_MIN = 24 * 60;
+
+// Pure analysis. otReq = OT request record {start, end} (HH:MM; end<start ⇒
+// crosses midnight — same rule as ot-planner.js). Punches: d.in/d.out; an out
+// earlier than the in belongs to the next calendar day. All minutes absolute
+// from the shift day's 00:00. Returns null when no usable request start/end.
+function _wtcAnalyzeDay(d, otReq) {
+  if (!d || !otReq || !otReq.start || !otReq.end) return null;
+  const reqStart = _hhmmToMin(otReq.start);
+  const reqCross = otReq.end < otReq.start;
+  const reqEnd = _hhmmToMin(otReq.end) + (reqCross ? WTC_DAY_MIN : 0);
+
+  const hasIn = !!d.in, hasOut = !!d.out;
+  if (!hasIn && !hasOut) return null;
+  const inMin = hasIn ? _hhmmToMin(d.in) : null;
+  const outCross = hasIn && hasOut && _hhmmToMin(d.out) < inMin;
+  const outMin = hasOut ? _hhmmToMin(d.out) + (outCross ? WTC_DAY_MIN : 0) : null;
+
+  // inGap: checked in LATER than requested start (missing head of the shift)
+  // outGap: checked out EARLIER than requested end (missing tail)
+  const inGap = inMin != null ? Math.max(0, inMin - reqStart) : 0;
+  const outGap = outMin != null ? Math.max(0, reqEnd - outMin) : 0;
+
+  const inBad = inGap > LOST_OT_TOLERANCE_MIN;
+  const outBad = outGap > LOST_OT_TOLERANCE_MIN;
+  const side = inBad && outBad ? 'both' : inBad ? 'in' : outBad ? 'out' : 'none';
+
+  return {
+    reqStart, reqEnd, reqCross, inMin, outMin, outCross, inGap, outGap, side,
+    // Suggested fix = align punches with the OT request (user can still edit)
+    sugIn: _minToHhmm(((reqStart % WTC_DAY_MIN) + WTC_DAY_MIN) % WTC_DAY_MIN),
+    sugOut: _minToHhmm(((reqEnd % WTC_DAY_MIN) + WTC_DAY_MIN) % WTC_DAY_MIN),
+    sugOutNextDay: reqCross,
+  };
+}
+
+// Legacy fallback when no OT request record exists for the date: extend the
+// checkout by lostMin — but with CORRECT day math (the old code computed
+// nextDay from raw HH:MM, so a +1d punch of 03:01 + 5:00 became "08:01
+// same-day", i.e. before the shift started).
+function _wtcFallbackSuggestion(d, parts) {
+  const inMin = _hhmmToMin(d && d.in);
+  const outCross = !!(d && d.in && d.out && _hhmmToMin(d.out) < inMin);
+  const outAbs = _hhmmToMin(d && d.out) + (outCross ? WTC_DAY_MIN : 0);
+  const sugAbs = outAbs + ((parts && parts.lostMin) || 0);
+  return {
+    time: _minToHhmm(((sugAbs % WTC_DAY_MIN) + WTC_DAY_MIN) % WTC_DAY_MIN),
+    nextDay: sugAbs >= WTC_DAY_MIN,
+  };
+}
+
+// Best-effort OT request lookup from ot-requests.json — handles both a bare
+// array and the {requests:[...]} wrapper. Null on any failure (modal then
+// falls back to the low-confidence suggestion).
+async function _findOtRequestForDate(date) {
+  try {
+    if (typeof _loadOtRequestsForConflicts !== 'function') return null;
+    const raw = await _loadOtRequestsForConflicts();
+    const arr = Array.isArray(raw) ? raw
+      : (raw && Array.isArray(raw.requests)) ? raw.requests : [];
+    return arr.find(r => r && r.date === date) || null;
+  } catch { return null; }
+}
+
+// Live impact math from the times the user actually typed. (The old preview
+// printed the static gapMin no matter what was entered.)
+function _wtcPreviewCalc(s, newInHhmm, newOutHhmm, newOutNextDay) {
+  const hasIn = !!(newInHhmm && /^\d{1,2}:\d{2}$/.test(newInHhmm));
+  const inAbs = hasIn ? _hhmmToMin(newInHhmm) : s.originalInAbs;
+  const outAbs = _hhmmToMin(newOutHhmm) + (newOutNextDay ? WTC_DAY_MIN : 0);
+  const newRecognizedMin = Math.max(0, (outAbs - inAbs) - s.breakMin);
+  const recoveredMin = newRecognizedMin - s.recognizedMin;
+  let estYen = 0;
+  if (recoveredMin > 0 && s.gapMin > 0) {
+    estYen = Math.min(s.gapYen, Math.floor(s.gapYen * recoveredMin / s.gapMin));
+  }
+  return {
+    newInHhmm: hasIn ? newInHhmm : (s.originalIn || '—'),
+    startChanged: hasIn && newInHhmm !== s.originalIn,
+    newOutHhmm, newOutNextDay,
+    newRecognizedMin, recoveredMin, estYen,
+  };
+}
+
+// Comparison table + guidance banner rendered into #wtcCompare.
+function _wtcCompareHtml(s) {
+  const a = s.analysis;
+  const cell = 'padding:3px 6px;font-size:0.78rem;';
+  const grid = 'display:grid;grid-template-columns:1.1fr 1fr 1fr 1.15fr;gap:2px;';
+  const head = `<div style="${grid}font-weight:600;color:var(--muted-foreground);border-bottom:1px solid var(--border);margin-bottom:2px">
+      <span style="${cell}"></span><span style="${cell}">OT Request</span><span style="${cell}">Ghi nhận</span><span style="${cell}">Chênh lệch</span>
+    </div>`;
+  const row = (label, c1, c2, c3, cls) =>
+    `<div style="${grid}">
+      <span style="${cell}color:var(--muted-foreground)">${label}</span>
+      <span style="${cell}">${c1}</span><span style="${cell}">${c2}</span>
+      <span style="${cell}${cls === 'bad' ? 'color:var(--destructive,#ef4444);font-weight:600' : cls === 'ok' ? 'color:var(--success,#22c55e)' : ''}">${c3}</span>
+    </div>`;
+  const hh = (m) => _minToHhmm(((m % WTC_DAY_MIN) + WTC_DAY_MIN) % WTC_DAY_MIN);
+
+  if (!a) {
+    return head
+      + row('Check-in', '—', s.originalIn || '—', '', '')
+      + row('Check-out', '—', (s.originalEnd || '—') + (s.originalEndNextDay ? ' (+1d)' : ''), '', '')
+      + `<div style="margin-top:6px;font-size:0.78rem;color:var(--orange,#f59e0b)">⚠ Không tìm thấy OT request (giờ bắt đầu/kết thúc) cho ngày này — không so sánh được từng phía; gợi ý check-out bên dưới chỉ là suy diễn từ tổng giờ thiếu (kém chính xác).</div>`;
+  }
+
+  const inBad = a.inGap > LOST_OT_TOLERANCE_MIN;
+  const outBad = a.outGap > LOST_OT_TOLERANCE_MIN;
+  let html = head
+    + row('Check-in (出勤)', hh(a.reqStart), s.originalIn || '—',
+        inBad ? `muộn ${_minToHhmm(a.inGap)}` : '✓', inBad ? 'bad' : 'ok')
+    + row('Check-out (退勤)', hh(a.reqEnd) + (a.reqCross ? ' (+1d)' : ''),
+        (s.originalEnd || '—') + (a.outCross ? ' (+1d)' : ''),
+        outBad ? `sớm ${_minToHhmm(a.outGap)}` : '✓', outBad ? 'bad' : 'ok')
+    + row('Giờ công nhận', s.otRequest || '—', _minToHhmm(s.recognizedMin),
+        s.gapMin > 0 ? `thiếu ${_minToHhmm(s.gapMin)}` : 'đủ', s.gapMin > 0 ? 'bad' : 'ok');
+
+  let banner;
+  if (a.side === 'in') {
+    banner = `💡 Chênh lệch chính ở <strong>giờ check-in</strong> (muộn ${_minToHhmm(a.inGap)}). Đã điền sẵn check-in mới = <strong>${a.sugIn}</strong> theo OT request${outBad ? `; check-out nên là <strong>${a.sugOut}${a.sugOutNextDay ? ' (+1d)' : ''}</strong>` : ''}.`;
+  } else if (a.side === 'out') {
+    banner = `💡 Chênh lệch chính ở <strong>giờ check-out</strong> (sớm ${_minToHhmm(a.outGap)}). Đã điền sẵn check-out mới = <strong>${a.sugOut}${a.sugOutNextDay ? ' (+1d)' : ''}</strong> theo OT request.`;
+  } else if (a.side === 'both') {
+    banner = `💡 Cả hai phía đều thiếu so với OT request (vào muộn ${_minToHhmm(a.inGap)}, ra sớm ${_minToHhmm(a.outGap)}). Đã điền sẵn <strong>${a.sugIn}</strong> → <strong>${a.sugOut}${a.sugOutNextDay ? ' (+1d)' : ''}</strong> theo yêu cầu.`;
+  } else {
+    banner = `✓ Giờ vào/ra đã cover OT request — phần thiếu (${_minToHhmm(s.gapMin)}) chủ yếu do break không được tính công, không phải do giờ punch. Vẫn có thể sửa tay nếu cần.`;
+  }
+  return html + `<div style="margin-top:8px;padding:8px;background:var(--muted);border-radius:var(--radius-md);font-size:0.78rem;color:var(--muted-foreground)">${banner}</div>`;
 }
 
 function openWorkingTimeChangeModal(dayData) {
-  // dayData = { date, originalEnd, otRequest, gapMin, gapYen, suggestedNewEnd, suggestedNextDay }
+  // dayData = { date, day (detail row), otRequest, otReq, analysis,
+  //             gapMin, gapYen, suggestedNewEnd, suggestedNewEndNextDay, suggestedNewStart }
+  const d = dayData.day || {};
+  const inMin0 = _hhmmToMin(d.in);
+  const outCross0 = !!(d.in && d.out && _hhmmToMin(d.out) < inMin0);
   _wtcState = {
     date: dayData.date,
-    originalEnd: dayData.originalEnd,
-    otRequest: dayData.otRequest,
-    gapMin: dayData.gapMin,
-    gapYen: dayData.gapYen,
+    originalIn: d.in || '',
+    originalInAbs: inMin0,
+    originalEnd: d.out || '',
+    originalEndNextDay: outCross0,
+    originalOutAbs: _hhmmToMin(d.out) + (outCross0 ? WTC_DAY_MIN : 0),
+    breakMin: _hhmmToMin(d.break),
+    recognizedMin: _hhmmToMin(d.actualWorking),
+    otRequest: dayData.otRequest || '',
+    gapMin: dayData.gapMin || 0,
+    gapYen: dayData.gapYen || 0,
+    analysis: dayData.analysis || null,
   };
 
-  document.getElementById('wtcDate').value = dayData.date;
-  document.getElementById('wtcOriginalEnd').value = dayData.originalEnd || '';
-  document.getElementById('wtcOtRequest').value = dayData.otRequest || '—';
-  // Pre-fill with the suggested fix so the user can edit before submitting.
-  document.getElementById('wtcNewEndTime').value = dayData.suggestedNewEnd || '';
-  document.getElementById('wtcNewEndDate').value = dayData.suggestedNextDay ? 'next' : 'same';
-  document.getElementById('wtcReason').value = 'OT chưa được ghi nhận đủ — checkout quá sớm so với OT request';
-  document.getElementById('wtcStatus').innerHTML = '';
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  setVal('wtcDate', dayData.date);
+  setVal('wtcNewEndTime', dayData.suggestedNewEnd || '');
+  setVal('wtcNewEndDate', dayData.suggestedNewEndNextDay ? 'next' : 'same');
+
+  // Check-in correction field — only meaningful when we have the OT request
+  // start/end to compare against (analysis available).
+  const inGroup = document.getElementById('wtcStartGroup');
+  if (inGroup) inGroup.style.display = dayData.analysis ? '' : 'none';
+  setVal('wtcNewStartTime', (dayData.analysis && dayData.suggestedNewStart) || '');
+
+  // Side-aware default reason (user can still edit).
+  const a = dayData.analysis;
+  let reasonText = 'OT chưa được ghi nhận đủ — checkout quá sớm so với OT request';
+  if (a && a.side === 'in') reasonText = 'Check-in muộn hơn OT request — sửa giờ vào theo yêu cầu';
+  else if (a && a.side === 'out') reasonText = 'Checkout sớm hơn OT request — sửa giờ ra theo yêu cầu';
+  else if (a && a.side === 'both') reasonText = 'Giờ vào/ra không cover OT request — sửa cả hai theo yêu cầu';
+  else if (a && a.side === 'none') reasonText = 'Điều chỉnh giờ làm (OT request đã được cover — sửa theo thực tế)';
+  setVal('wtcReason', reasonText);
+
+  const cmp = document.getElementById('wtcCompare');
+  if (cmp) cmp.innerHTML = _wtcCompareHtml(_wtcState);
+
+  const statusEl = document.getElementById('wtcStatus');
+  if (statusEl) statusEl.innerHTML = '';
   updateWtcPreview();
 
   document.getElementById('wtcModal').classList.add('open');
@@ -1068,28 +1254,34 @@ function closeWtcModal() {
 function updateWtcPreview() {
   const newTime = document.getElementById('wtcNewEndTime').value;
   const newDate = document.getElementById('wtcNewEndDate').value;
+  const inEl = document.getElementById('wtcNewStartTime');
+  const newIn = (inEl && inEl.offsetParent !== null) ? inEl.value : '';
   const preview = document.getElementById('wtcPreviewText');
 
   if (!newTime) {
-    preview.innerHTML = '(Enter new checkout time to see impact)';
+    preview.textContent = '(Enter new checkout time to see impact)';
     return;
   }
 
-  const gapHours = (_wtcState.gapMin || 0) / 60;
-  preview.textContent = formatWorkingTimeChangePreview(
-    _wtcState.date, _wtcState.originalEnd, newTime, newDate === 'next',
-    gapHours, _wtcState.gapYen || 0
-  );
+  // Recompute from the entered times — NOT a static gap (old bug: the preview
+  // showed the same "Hours recovered" no matter what the user typed).
+  const calc = _wtcPreviewCalc(_wtcState, newIn, newTime, newDate === 'next');
+  preview.textContent = formatWorkingTimeChangePreview(_wtcState, calc);
 }
 
 async function submitWorkingTimeChange() {
   const newTime = document.getElementById('wtcNewEndTime').value;
   const newDate = document.getElementById('wtcNewEndDate').value;
+  const inEl = document.getElementById('wtcNewStartTime');
+  const rawStart = (inEl && inEl.offsetParent !== null) ? inEl.value : '';
+  // Only send the start correction when it actually differs from the record.
+  const startVal = (rawStart && rawStart !== _wtcState.originalIn) ? rawStart : '';
   const reason = document.getElementById('wtcReason').value;
   const statusEl = document.getElementById('wtcStatus');
   const submitBtn = document.getElementById('wtcSubmitBtn');
 
-  const { errors, warnings } = validateWorkingTimeChange(_wtcState.date, newTime, newDate === 'next');
+  const { errors, warnings } = validateWorkingTimeChange(
+    _wtcState.date, startVal, newTime, newDate === 'next', _wtcState);
   if (errors.length) {
     statusEl.innerHTML = errors.map(e => `❌ ${e}`).join('<br>');
     return;
@@ -1105,20 +1297,20 @@ async function submitWorkingTimeChange() {
     // Dispatch workflow. apiFetch throws on non-2xx and returns parsed JSON
     // (null for a 204 dispatch response) on success — so reaching this line
     // without an exception already means the dispatch was accepted.
+    const inputs = {
+      action_type: 'working_time_change',
+      date: _wtcState.date,
+      new_end_time: newTime,
+      new_end_next_day: String(newDate === 'next'),
+      reason: reason,
+    };
+    if (startVal) inputs.new_start_time = startVal;
     await apiFetch(
       `/repos/${OWNER}/${REPO}/actions/workflows/${TS_ACTION_WF}/dispatches`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          ref: 'main',
-          inputs: {
-            action_type: 'working_time_change',
-            date: _wtcState.date,
-            new_end_time: newTime,
-            new_end_next_day: String(newDate === 'next'),
-            reason: reason,
-          },
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ref: 'main', inputs }),
       }
     );
 
@@ -1138,29 +1330,59 @@ async function submitWorkingTimeChange() {
 document.addEventListener('DOMContentLoaded', function() {
   const timeInput = document.getElementById('wtcNewEndTime');
   const dateSelect = document.getElementById('wtcNewEndDate');
-  if (timeInput) timeInput.addEventListener('change', updateWtcPreview);
+  const startTimeInput = document.getElementById('wtcNewStartTime');
+  // 'input' fires on every keystroke/spinner tick — live preview while typing.
+  if (timeInput) timeInput.addEventListener('input', updateWtcPreview);
+  if (startTimeInput) startTimeInput.addEventListener('input', updateWtcPreview);
   if (dateSelect) dateSelect.addEventListener('change', updateWtcPreview);
 });
 
-// Validate new end time doesn't violate DokoKin constraints.
-// Returns { errors, warnings } — errors block submit, warnings require confirm().
-function validateWorkingTimeChange(date, newEndTime, isNextDay) {
+// Validate new times before submit. Returns { errors, warnings } —
+// errors block submit, warnings require confirm().
+function validateWorkingTimeChange(date, newStartTime, newEndTime, isNextDay, base) {
   const errors = [];
   const warnings = [];
+  const TIME_RE = /^\d{1,2}:\d{2}$/;
 
-  if (!newEndTime || !/^\d{2}:\d{2}$/.test(newEndTime)) {
+  if (!newEndTime || !TIME_RE.test(newEndTime)) {
     errors.push('Invalid time format (use HH:mm)');
     return { errors, warnings };  // no point checking date math on a malformed time
   }
+  // Regex alone accepts "25:00" — enforce a real clock range.
+  if (parseInt(newEndTime, 10) > 23) errors.push('Invalid hour in checkout time (use HH:mm)');
+  if (newStartTime && !TIME_RE.test(newStartTime)) {
+    errors.push('Invalid check-in time format (use HH:mm)');
+  } else if (newStartTime && parseInt(newStartTime, 10) > 23) {
+    errors.push('Invalid hour in check-in time (use HH:mm)');
+  }
 
-  // DokoKin constraint: working time change must be same/next day only
-  // Can't backdate beyond 1 day or future beyond 3 days
-  const today = jstNow();
+  // Sanity: corrected checkout must land AFTER corrected check-in. This catches
+  // the old "08:01 same-day" class of nonsense (a +1d punch extended as if it
+  // were same-day lands before the shift even started).
+  if (!errors.length && base) {
+    const inAbs = newStartTime ? _hhmmToMin(newStartTime) : base.originalInAbs;
+    const outAbs = _hhmmToMin(newEndTime) + (isNextDay ? WTC_DAY_MIN : 0);
+    if (outAbs <= inAbs) {
+      errors.push('New checkout must be after check-in — chọn "Next day (翌日)" nếu ca làm qua mezzo đen');
+    }
+  }
+
+  // Date window: DokoKin's exact backdating limit is unverified; the payroll
+  // cutoff (~15th) is the real deadline. Hard-block only absurd ranges and
+  // warn otherwise. The old rule (same day / yesterday / +3d future only)
+  // blocked legitimate fixes for lost-OT days up to a payroll month old —
+  // defeating the feature's purpose (e.g. 2026-12-06 caught on 12-13).
+  // See KNOWLEDGE.md §3.42.
+  const today = (typeof jstNow === 'function') ? jstNow() : new Date();
   const changeDate = new Date(date + 'T00:00:00+09:00');
   const daysDiff = Math.floor((today - changeDate) / (1000 * 60 * 60 * 24));
 
-  if (daysDiff < -3 || daysDiff > 1) {
-    errors.push('Working time change must be for same day, yesterday, or up to 3 days in the future');
+  if (daysDiff > 62) {
+    errors.push('Date is more than ~2 months old — outside any payroll cycle');
+  } else if (daysDiff < -7) {
+    errors.push('Date is too far in the future');
+  } else if (daysDiff > 7) {
+    warnings.push(`Backdated ${daysDiff} days — DokoKin may reject if the payroll period is closed`);
   }
 
   // Payroll cutoff check (typically 15th) — not verified against the actual
@@ -1173,19 +1395,30 @@ function validateWorkingTimeChange(date, newEndTime, isNextDay) {
   return { errors, warnings };
 }
 
-// Format preview text for display to user
-function formatWorkingTimeChangePreview(date, originalEnd, newEnd, isNextDay, gapHours, estimatedYen) {
-  return `
-Date: ${date}
-Original checkout: ${originalEnd}
-New checkout: ${newEnd} (${isNextDay ? 'next day' : 'same day'})
+// Format preview text for display to user. `calc` comes from _wtcPreviewCalc —
+// it reflects the times the user actually entered (the old version printed the
+// static gap no matter what was typed).
+function formatWorkingTimeChangePreview(s, calc) {
+  const endSfx = s.originalEndNextDay ? ' (+1d)' : '';
+  const newEndSfx = calc.newOutNextDay ? ' (+1d)' : '';
+  const rec = calc.recoveredMin >= 0
+    ? `+${_minToHhmm(calc.recoveredMin)}`
+    : `−${_minToHhmm(Math.abs(calc.recoveredMin))}`;
+  let text = `
+Date: ${s.date}
+Check-in : ${s.originalIn || '—'}  →  ${calc.newInHhmm}${calc.startChanged ? '' : '  (unchanged)'}
+Check-out: ${s.originalEnd || '—'}${endSfx}  →  ${calc.newOutHhmm}${newEndSfx}
 
-Hours recovered: ${gapHours.toFixed(2)}h
-Estimated gross: ¥${estimatedYen.toLocaleString()}
-
+Giờ công nhận: ${_minToHhmm(s.recognizedMin)}  →  ${_minToHhmm(calc.newRecognizedMin)}
+Phục hồi: ${rec}   (OT request: ${s.otRequest || '—'})
+Gross ước tính: ¥${calc.estYen.toLocaleString()}`;
+  if (s.breakMin > 0) {
+    text += `\nBreak ${_minToHhmm(s.breakMin)} vẫn bị trừ — giờ công nhận = span − break.`;
+  }
+  text += `
 Note: Actual amount depends on payroll rules & deductions.
-Submit before payroll cutoff (usually 15th).
-  `.trim();
+Submit before payroll cutoff (usually 15th).`;
+  return text.trim();
 }
 
 // Expose modal functions for HTML

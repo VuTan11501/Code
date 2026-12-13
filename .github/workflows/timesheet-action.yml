@@ -45,7 +45,7 @@ on:
         required: false
         default: "tanvc"
       dry_run:
-        description: "[Timesheet] Do everything except the final POST /save"
+        description: "[Timesheet | Working Time Change] Do everything except the final POST (month save / working-time submit)"
         required: false
         type: boolean
         default: false
@@ -67,6 +67,10 @@ on:
         description: "[Working Time Change] Is new time on next day? (true/false)"
         required: false
         default: "false"
+      new_start_time:
+        description: "[Working Time Change] New check-in time (HH:mm, same day as shift; optional — send when the gap is on the check-in side)"
+        required: false
+        default: ""
       reason:
         description: "[Working Time Change] Reason / notes"
         required: false
@@ -142,11 +146,13 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
           INPUT_DATE: ${{ github.event.inputs.date }}
-          # original_end_time is fetched server-side from the live dakoku
-          # record (displayEndWorkingTime) inside the Python worker itself.
+          # original_end_time / original_start_time are fetched server-side from
+          # the live dakoku record inside the Python worker itself.
           INPUT_NEW_END_TIME: ${{ github.event.inputs.new_end_time }}
           INPUT_NEW_END_NEXT_DAY: ${{ github.event.inputs.new_end_next_day }}
+          INPUT_NEW_START_TIME: ${{ github.event.inputs.new_start_time }}
           INPUT_REASON: ${{ github.event.inputs.reason }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: |
           cd $GITHUB_WORKSPACE/.github/scripts
           python3 dokokin_working_time_change.py

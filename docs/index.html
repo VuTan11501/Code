@@ -1390,16 +1390,14 @@ wrangler login</pre>
           <input type="date" id="wtcDate" readonly class="input">
         </div>
 
-        <!-- Original checkout time (display, not editable) -->
-        <div class="form-group">
-          <label>Original checkout (実際のチェックアウト時刻)</label>
-          <input type="time" id="wtcOriginalEnd" readonly class="input" style="opacity: 0.6;">
-        </div>
+        <!-- Comparison: OT request vs actual record + fix guidance
+             (rendered by openWorkingTimeChangeModal → _wtcCompareHtml) -->
+        <div id="wtcCompare" style="margin: 0 0 1rem;"></div>
 
-        <!-- OT request (display) -->
-        <div class="form-group">
-          <label>OT requested (OT要求時間)</label>
-          <input type="text" id="wtcOtRequest" readonly class="input" placeholder="e.g. 11:00" style="opacity: 0.6;">
+        <!-- New check-in (editable; shown only when the OT request start/end is known) -->
+        <div class="form-group" id="wtcStartGroup" style="display: none;">
+          <label>New check-in (新しいチェックイン時刻) — same day (当日)</label>
+          <input type="time" id="wtcNewStartTime" class="input">
         </div>
 
         <!-- New checkout time (editable, pre-filled with suggestion) -->
@@ -1407,13 +1405,13 @@ wrangler login</pre>
           <label>New checkout time (新しいチェックアウト時刻) *</label>
           <div style="display: flex; gap: 0.5rem;">
             <input type="time" id="wtcNewEndTime" class="input" required>
-            <select id="wtcNewEndDate" class="select" style="min-width: 80px;">
-              <option value="same">Same day (当日)</option>
+            <select id="wtcNewEndDate" class="select" style="min-width: 110px;">
+              <option value="same">Shift day (当日)</option>
               <option value="next">Next day (翌日)</option>
             </select>
           </div>
           <div style="font-size: 0.75rem; color: var(--muted-foreground); margin-top: 0.25rem;">
-            💡 Đã gợi ý giờ ra đủ cover OT đã đăng ký — có thể sửa trước khi gửi.
+            💡 Đã điền theo OT request (xem bảng so sánh phía trên) — có thể sửa trước khi gửi.
           </div>
         </div>
 
@@ -1447,7 +1445,7 @@ wrangler login</pre>
      Source files live in docs/js/* for development; the bundle is what ships.
      To work on the raw source instead, comment the line below and re-enable
      the individual <script defer src="js/X.js"> tags (see git history). -->
-<script defer src="dist/app.bundle.min.js?v=117"></script>
+<script defer src="dist/app.bundle.min.js?v=118"></script>
 <!-- AI Proposal confirmation modal (Phase 3) -->
 <div id="aiProposalModal" class="proposal-modal" role="dialog" aria-modal="true" aria-labelledby="aiProposalTitle" hidden aria-hidden="true">
 

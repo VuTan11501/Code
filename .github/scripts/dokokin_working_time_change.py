@@ -8,6 +8,7 @@ Zero external dependencies (stdlib only).
 import os
 import sys
 import json
+import re
 import urllib.request
 import urllib.parse
 from datetime import datetime, timezone, timedelta
@@ -132,14 +133,20 @@ def update_working_time(token, payload):
     
     Endpoint: POST https://api.fjpservice.com/api/dakoku/{date}/working-time
     
-    Payload:
+    Payload (camelCase + appId — mirrors the PROVEN dakoku write convention
+    from do_dakoku in gh_checkin.py; the working-time endpoint contract has
+    never been exercised in production, so the first real submit is the live
+    test — use DRY_RUN=1 to preview the exact body):
     {
+      "appId": "com.fjp.portal",
       "date": "2026-10-11",
+      "employeeId": 8883,
       "original_end_time": "23:00",
       "new_end_time": "02:30",
       "new_end_next_day": true,
       "reason": "OT not yet reflected in timesheet",
-      "employee_id": "8883"
+      "original_start_time": "18:00",   // only when correcting check-in
+      "new_start_time": "17:30"         // only when correcting check-in
     }
     """
     date = payload.get("date")
@@ -187,7 +194,9 @@ def main():
     original_end = os.getenv("INPUT_ORIGINAL_END", "")
     new_end_time = os.getenv("INPUT_NEW_END_TIME", "")
     new_end_next_day_str = os.getenv("INPUT_NEW_END_NEXT_DAY", "false")
+    new_start_time = (os.getenv("INPUT_NEW_START_TIME", "") or "").strip()
     reason = os.getenv("INPUT_REASON", "")
+    dry_run = os.getenv("INPUT_DRY_RUN", "").lower() in ("1", "true", "yes")
     employee_id = os.getenv("EMPLOYEE_ID", EMPLOYEE_ID)
     refresh_token = os.getenv("AZURE_REFRESH_TOKEN", "")
 
@@ -201,14 +210,30 @@ def main():
         log.info("❌ INPUT_NEW_END_TIME is required")
         return 1
 
+    def _parse_hhmm(s):
+        """'HH:mm' → minutes; None when malformed or out of clock range."""
+        m = re.match(r"^(\d{1,2}):(\d{2})$", s or "")
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            return None
+        return int(m.group(1)) * 60 + int(m.group(2))
+
+    # Fail fast on malformed times (before burning a token refresh).
+    if _parse_hhmm(new_end_time) is None:
+        log.info(f"❌ INPUT_NEW_END_TIME invalid: {new_end_time!r} (want HH:mm)")
+        return 1
+    if new_start_time and _parse_hhmm(new_start_time) is None:
+        log.info(f"❌ INPUT_NEW_START_TIME invalid: {new_start_time!r} (want HH:mm)")
+        return 1
+
     log.info("=" * 60)
     log.info("DokoKin Working Time Change Request")
     log.info("=" * 60)
     log.info(f"Date: {date}")
-    log.info(f"Original end time: {original_end}")
+    log.info(f"New start time: {new_start_time or '(unchanged)'}")
     log.info(f"New end time: {new_end_time}")
     log.info(f"Next day: {new_end_next_day}")
     log.info(f"Reason: {reason}")
+    log.info(f"Dry run: {dry_run}")
     log.info(f"Employee ID: {employee_id}")
 
     try:
@@ -231,23 +256,55 @@ def main():
         current = get_dakoku_record(dokokin_token, date)
         log.info(f"✅ Current record: {json.dumps(current, ensure_ascii=False, indent=2)}")
 
-        # Prefer the server's own recorded checkout time over whatever the
-        # frontend sent (it may not have sent one at all), so the payload
-        # always reflects the real original_end_time.
+        # Prefer the server's own recorded times over whatever the frontend
+        # sent, so the payload always reflects the real original_*_time.
         server_original_end = current.get("displayEndWorkingTime") or ""
+        server_original_start = current.get("displayStartWorkingTime") or ""
         if server_original_end:
             original_end = server_original_end
+
+        # ── Sanity validation (absolute minutes from shift-day 00:00) ──
+        # The corrected checkout must land AFTER the corrected check-in and
+        # the span must be plausible. This catches the "extend checkout by
+        # lostMin" class of nonsense (a +1d punch 'fixed' to an early
+        # same-day time lands before the shift even started).
+        eff_start_src = new_start_time or server_original_start
+        eff_start = _parse_hhmm(eff_start_src)
+        eff_end = _parse_hhmm(new_end_time) + (1440 if new_end_next_day else 0)
+        if eff_start is not None:
+            if eff_end <= eff_start:
+                raise ValueError(
+                    f"New checkout ({new_end_time}{' +1d' if new_end_next_day else ''}) "
+                    f"must be after check-in ({eff_start_src}) — span would be negative")
+            if eff_end - eff_start > 24 * 60:
+                raise ValueError(
+                    f"Corrected span exceeds 24h ({eff_end - eff_start} min) — implausible, refusing")
 
         # Step 4: Submit working time change
         log.info("\n[4/5] Submitting working time change request...")
         payload = {
+            # Proven conventions from the live dakoku write API (do_dakoku in
+            # gh_checkin.py): appId + camelCase keys. The working-time
+            # endpoint itself is unexercised in production — first real submit
+            # is the live test; DRY_RUN=1 previews this exact body.
+            "appId": "com.fjp.portal",
             "date": date,
-            "original_end_time": original_end,
-            "new_end_time": new_end_time,
-            "new_end_next_day": new_end_next_day,
+            "employeeId": int(employee_id) if str(employee_id).isdigit() else employee_id,
+            "originalEndTime": original_end,
+            "newEndTime": new_end_time,
+            "newEndNextDay": new_end_next_day,
             "reason": reason,
-            "employee_id": employee_id,
         }
+        if new_start_time:
+            payload["originalStartTime"] = server_original_start
+            payload["newStartTime"] = new_start_time
+
+        # ── DRY RUN: validate + show the exact payload, no POST, no email ──
+        if dry_run:
+            log.info("🧪 DRY_RUN=1 — validation passed; skipping POST and email")
+            log.info("Payload would be:\n" + json.dumps(payload, ensure_ascii=False, indent=2))
+            gha_output("status", "dry-run")
+            return 0
 
         result = update_working_time(dokokin_token, payload)
         log.info(f"✅ Working time changed successfully")
@@ -274,6 +331,7 @@ def main():
           <body style="font-family: sans-serif; color: #333;">
             <h2>✅ Working Time Change Submitted</h2>
             <p><strong>Date:</strong> {date}</p>
+            {f'<p><strong>Check-in:</strong> {server_original_start or "?"} → <strong>{new_start_time}</strong></p>' if new_start_time else ''}
             <p><strong>Original end time:</strong> {original_end}</p>
             <p><strong>New end time:</strong> {new_end_time}</p>
             <p><strong>Next day:</strong> {"Yes" if new_end_next_day else "No"}</p>
