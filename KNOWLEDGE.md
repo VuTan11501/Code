@@ -319,6 +319,12 @@ _(source: checkpoint 015)_
 - **Fix**: re-inserted the two `@emnapi/{core,runtime}` blocks (verbatim from the last good lock) before `@emnapi/wasi-threads` in `package-lock.json`; their referrers were untouched so the tree validates. Commit `e771bfe`. `npm ci` + `build:css` + `build:js` then pass.
 - **Prevention**: do NOT regenerate `package-lock.json` on Windows for this repo — it silently drops cross-platform optional deps. Either regen on Linux/CI, or after a Windows regen `git diff package-lock.json | grep emnapi` and restore any removed `@emnapi/*` (and other `optional:true` cross-platform) entries. Whoever edits `package.json` deps MUST regenerate the lock in the SAME commit.
 
+### 3.41 In-place mutation defeats change detection — timesheet Gist froze between month rollovers
+- **Symptom**: Dashboard "Timesheet" tab shows days-to-weeks-old data while the `Timesheet Fetch` Action runs green **daily**, logging `✓ 2026-12: 31 days, actual=92:20` (fresh from DokoKin) followed immediately by `No month-level changes detected — skip Gist PATCH.` Gist `timesheet-history.json` `updated_at` frozen at 2026-12-01 → 2026-12-13 (12 days); `2026-12.displayTotalActualWorkingTime` still `""` despite 92:20 hours already worked.
+- **Root cause**: `gh_timesheet_fetch.py` `main()` did `months_obj = existing.get("months")` — an **alias** of `existing["months"]`, not a copy — then `months_obj[k] = v` per fetched month mutated the parsed Gist payload **in place**. Only afterwards it captured `old_months = existing.get("months")` for the "unchanged → skip PATCH" comparison (added in 4f94533, broken from birth): `old_months` and `new_months` then hold the same merged content → equality always true → skip → Gist never written. The only escape was a **month rollover**: merge yields 7 months, prune cuts to 6 → key sets differ → dicts unequal → PATCH (hence the last write was the 2026-12-01 14:37 JST rollover run). Second latent bug: snapshots carry `fetched_at = datetime.now()` per fetch, so even with correct capture order an identical re-fetch would look "changed" → daily no-op PATCHes, defeating 4f94533's purpose.
+- **Fix**: `gh_timesheet_fetch.py` — (1) capture `old_months`/`old_account`/`old_keep` **before** merging; (2) new `_merge_months(existing, fetched, months_keep)` merges into `dict(existing)` and **never mutates its input**, returning `(new_months, pruned_keys)`; (3) new `_content_only(months)` strips `fetched_at` from the equality check so identical content still skips the PATCH while real changes always write. Regression tests: `tests/unit/test_gh_timesheet_fetch.py` (7 cases incl. the exact freeze scenario + non-mutation guard).
+- **Prevention**: When adding a "skip if unchanged" guard, the before-state reference must be captured (or copied) **before** any code path mutates the parsed payload — and a unit test must assert the input still `==` a pristine copy after the merge. Heuristic: if a cache/skip optimization freezes data at "convenient" boundaries (month rollovers, deploys), suspect self-comparison. Never include per-run timestamps (`fetched_at`, `updated_at`) in change-detection equality — strip them via a dedicated `_content_only`-style projection.
+
 ---
 
 ## 4. Build & test commands
@@ -413,4 +419,4 @@ If any step fails, capture the workflow log via `pwsh scripts/fetch-run-logs.ps1
 
 ---
 
-_Last reviewed: 2026-05-30_
+_Last reviewed: 2026-12-13_
