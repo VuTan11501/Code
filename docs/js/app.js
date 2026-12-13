@@ -62,26 +62,51 @@ const SCHEDULE = {
 // ═══════════════════════════════════════════════════
 const STORAGE_KEY = 'wf_dash_vault';
 const SESSION_KEY = 'wf_dash_session';
+const SESSION_PERSIST_KEY = 'wf_dash_session_persist';
+const SESSION_REMEMBER_MS = 30 * 24 * 60 * 60 * 1000; // remembered-login window
 let sessionToken = null;
 
-// Restore session from sessionStorage (survives reload, cleared on tab close)
+// Restore session: sessionStorage first (tab-scoped), then the persistent
+// copy while unexpired -- so closing/reopening the browser or PWA does not
+// demand the passphrase every time. Expired/malformed copies are dropped.
 function restoreSession() {
   const saved = sessionStorage.getItem(SESSION_KEY);
   if (saved) {
     sessionToken = saved;
     return true;
   }
+  try {
+    const raw = localStorage.getItem(SESSION_PERSIST_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p && p.t && p.exp > Date.now()) {
+        sessionToken = p.t;
+        sessionStorage.setItem(SESSION_KEY, p.t);
+        return true;
+      }
+      localStorage.removeItem(SESSION_PERSIST_KEY);
+    }
+  } catch {}
   return false;
 }
 
 function saveSession(token) {
   sessionToken = token;
   sessionStorage.setItem(SESSION_KEY, token);
+  // Remembered copy (30 days): survives browser/PWA restarts. Cleared by
+  // clearSession() on manual/auto lock. Trade-off: the decrypted token rests
+  // in this browser profile -- fine on a personal device; use Lock on shared
+  // machines.
+  try {
+    localStorage.setItem(SESSION_PERSIST_KEY,
+      JSON.stringify({ t: token, exp: Date.now() + SESSION_REMEMBER_MS }));
+  } catch {}
 }
 
 function clearSession() {
   sessionToken = null;
   sessionStorage.removeItem(SESSION_KEY);
+  try { localStorage.removeItem(SESSION_PERSIST_KEY); } catch {}
   if (typeof cachedGithubUser !== 'undefined') cachedGithubUser = null;
   // Invalidate ETag cache — token changed, cached responses may differ for new user.
   if (typeof window.__clearEtagCache === 'function') window.__clearEtagCache();
