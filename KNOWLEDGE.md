@@ -63,6 +63,7 @@ Format: `<type>(<scope>): <subject>` + optional body + `Co-authored-by:` trailer
 | `agents-ui` | Next.js Tans Agents UI (`src/`) |
 | `docs` | Markdown documentation only |
 | `graph-dashboard` | Understand-Anything knowledge-graph dashboard (`graph-dashboard/`, `scripts/sync-graph-dashboard.mjs`, `.understand-anything/`) |
+| `findmy` | FindMy Browser Keeper (`findmy-browser/` — resident-Chrome iCloud Find My poller) |
 
 ### Examples
 ✅ `fix(suica-pdf): remap U+00AD soft-hyphen in ToUnicode CMap`

@@ -23,6 +23,7 @@ copilot-session-*.md
 README.md
 AGENTS.md
 !graph-dashboard/README.md
+!findmy-browser/README.md
 
 
 cloudflare-worker/.wrangler/

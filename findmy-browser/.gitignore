@@ -1,0 +1,7 @@
+# Runtime state never lives in the repo (real state is in %LOCALAPPDATA%\FindMyBrowser)
+state/
+logs/
+*.log
+fmip_capture.jsonl
+devices.json
+__pycache__/

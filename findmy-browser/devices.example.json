@@ -1,0 +1,6 @@
+{
+  "mapping": {
+    "iPhone cua toi": ""
+  },
+  "_huong_dan": "Copy file này thành devices.json cùng thư mục. Mỗi key là nhãn bạn muốn hiện trong location.json; value là chuỗi con của device id HOẶC tên thiết bị để khớp (bỏ trống = không khớp, fallback lấy thiết bị đầu tiên có vị trí). Lấy id thật từ location.json sau lần poll đầu tiên."
+}

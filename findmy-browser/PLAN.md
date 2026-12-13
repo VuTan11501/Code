@@ -45,7 +45,18 @@ Bất biến an toàn (cấm vi phạm):
 
 ---
 
-## Phase 0 — Spike kiểm chứng 3 giả định (bắt buộc trước khi viết keeper)
+## Trạng thái triển khai
+
+- **2026-12-13 — Phase 1 skeleton đã commit** (trừ thao tác đăng nhập passkey
+  do người dùng tự làm sau): `keeper.py` (setup/run/renew/status),
+  `probe_traffic.py` (Phase 0a), `devices.example.json`,
+  `taskschd_install.ps1`, `README.md`, tests `tests/unit/test_findmy_keeper.py`.
+  Scope commit mới: `findmy` (đã thêm vào allowlist §2 + precommit-check).
+- **Chưa xong / còn lại**: Phase 0 (spike traffic + passkey trust + UA/IP —
+  cần người dùng đăng nhập), Phase 2 nghiệm thu trên máy, cấu hình
+  `devices.json` sau poll đầu tiên.
+
+## Phase 0 — Spike kiểm chứng 3 giả định (bắt buộc trước khi tin keeper)
 
 ### 0a. Traffic thật của icloud.com/find
 - `scripts/probe_traffic.py`: attach CDP vào Chrome do keeper mở, log mọi
