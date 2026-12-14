@@ -385,7 +385,10 @@ _FETCH_JS = """async (cfg) => {
             const init = await call('initClient');
             if (init.ok) r = await call('refreshClient');
         }
-        if (!r.ok) return { error: 'refresh_' + r.status };
+        if (!r.ok) {
+            const body = await r.text().catch(() => '');
+            return { error: 'refresh_' + r.status + ': ' + body.slice(0, 300) };
+        }
         const j = await r.json();
         const apps = (j && j.apps) || {};
         const fm = apps.findmyiPhone || apps.FindMyiPhone || {};
@@ -883,11 +886,18 @@ def cmd_setup(args) -> int:
         deadline = time.time() + args.wait
         last_log = 0.0
         live_since: float | None = None
+        live_streak = 0
         observe = getattr(args, "observe", 0) or 0
+        fmip_cfg = load_fmip_config(base)
         while time.time() < deadline:
             live = session_is_live(page)
             now_t = time.time()
-            if live and live_since is None:
+            # Require TWO consecutive live checks before trusting it: on a
+            # fresh page the sign-in iframe takes seconds to inject, so a
+            # single iframe-absent read is a false positive (observed
+            # 2026-12-14: "died after 16s" on a page nobody had logged into).
+            live_streak = live_streak + 1 if live else 0
+            if live_streak >= 2 and live_since is None:
                 live_since = now_t
                 print("✅ Phiên iCloud đã sẵn sàng (trusted web session).")
                 write_status("ready", base)
@@ -908,6 +918,13 @@ def cmd_setup(args) -> int:
                     print(f"⚠ Session died after {died_after:.0f}s — xem fmip_capture.jsonl để biết endpoint nào trả lỗi cuối.")
                     write_status("needs_login", base, last_error=f"died_after_{died_after:.0f}s")
                     break
+                # Real FMIP poll each iteration: acts as keepalive AND
+                # captures the exact death signature (status + body snippet).
+                res = poll_once(page, fmip_cfg)
+                if res.get("error"):
+                    print(f"   poll@{now_t - live_since:.0f}s ERROR: {res['error']}")
+                else:
+                    print(f"   poll@{now_t - live_since:.0f}s OK devices={len(res.get('devices', []))}")
                 if observe and now_t - live_since >= observe:
                     print(f"✅ Session survived observation window ({observe}s) — phiên bền.")
                     break
