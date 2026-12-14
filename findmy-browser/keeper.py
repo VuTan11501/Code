@@ -58,12 +58,17 @@ FINDMY_URL = "https://www.icloud.com/find"
 VALIDATE_URL = "https://setup.icloud.com/setup/ws/1/validate"
 
 DEFAULT_FMIP = {
-    # p{NN}-fmipweb.icloud.com host + clientBuildNumber are confirmed/adjusted
-    # by probe_traffic.py (Phase 0a) — until then these defaults follow the
-    # values used by pyicloud and the MiscUtilities PowerShell reference.
-    "endpoint": "https://p36-fmipweb.icloud.com/fmipservice/client/web/refreshClient",
-    "client_build_number": "2237",
-    "poll_seconds": 900,       # 15 min — polling faster buys nothing (PLAN)
+    # Captured from the real app 2026-12-14 (probe during first logins):
+    #   host p39-fmipweb, FMIP app build 2638Build19. dsid + a stable
+    #   client_id live in state/fmip_override.json (account identifiers
+    #   never go into the repo).
+    "endpoint": "https://p39-fmipweb.icloud.com/fmipservice/client/web/refreshClient",
+    "client_build_number": "2638Build19",
+    "dsid": "",
+    "client_id": "",
+    "poll_seconds": 300,       # 5 min: FMIP web session idle-expires in
+                               # ~8-17 min (HA core #190817) — keepalive via
+                               # refreshClient, not 15-min polls
     "quiet_start": 23,         # local hour; no proactive locate 23:00–06:59
     "quiet_end": 7,
 }
@@ -336,53 +341,50 @@ def wait_for_session_page(base: Path = BASE):
 # ─── Session & FMIP polling ───────────────────────────────────────────────
 
 def session_is_live(page) -> bool:
-    """Live == (a) no idmsa sign-in iframe in the Find app AND (b) POST
-    /setup/ws/1/validate returns 200 from inside the icloud.com origin.
+    """Live == no idmsa sign-in iframe inside the Find app page.
 
-    Diagnosis 2026-12-14 (first real login): the old GET-based check NEVER
-    fired even while the user was visibly signed in (validate wants POST,
-    as pyicloud uses), and the FMIP web session itself died ~1 min after
-    login while the trust cookie (X_APPLE_WEB_KB-*) persisted. The iframe
-    signal is zero-cost (no extra requests) and matches what the user sees;
-    POST validate confirms server-side. Probe (`setup --probe`) captures
-    the exact death moment on the next login — see PLAN Phase 0."""
+    Diagnosis 2026-12-14 (two real logins): synthetic /validate fetches
+    never returned 200 (app calls carry clientId/requestId params; ours
+    didn't — and the malformed polls may themselves poison the session,
+    which died ~1 min after login both times while the X_APPLE_WEB_KB trust
+    cookie persisted). The iframe signal needs ZERO extra requests and
+    matches exactly what the user sees: sign-in iframe present == signed
+    out. Server-side truth comes from refreshClient statuses in poll_once.
+    """
     try:
-        res = page.evaluate(
-            """async (url) => {
-                const hasSigninIframe = !!document.querySelector(
-                    'iframe[src*="idmsa.apple.com"]');
-                let status = -1;
-                try {
-                    const r = await fetch(url, {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: '{}',
-                    });
-                    status = r.status;
-                } catch (e) { status = -1; }
-                return { hasSigninIframe, status };
-            }""",
-            VALIDATE_URL,
+        return not page.evaluate(
+            """() => !!document.querySelector('iframe[src*="idmsa.apple.com"]')"""
         )
-        return (not res.get("hasSigninIframe")) and int(res.get("status", -1)) == 200
     except Exception:
         return False
 
 
-# Executed inside the page: validate → build refreshClient URL → parse devices.
+# Executed inside the page: refreshClient directly with the captured
+# account parameters (p39 host / 2638Build19 / dsid — see fmip_override.json,
+# auto-discovered by probe_traffic.py from the real app's own URLs).
+# NO synthetic /validate call: malformed validates appear to poison the
+# FMIP session (2026-12-14 diagnosis). On 421 we retry once behind an
+# initClient call (the app's own login sequence), then give up → NEEDS_LOGIN.
 _FETCH_JS = """async (cfg) => {
+    const base = cfg.endpoint;  // .../fmipservice/client/web/refreshClient
+    const mk = (action) => {
+        const u = new URL(base.replace(/refreshClient$/, action));
+        u.searchParams.set('clientBuildNumber', String(cfg.client_build_number));
+        u.searchParams.set('clientMasteringNumber', String(cfg.client_build_number));
+        u.searchParams.set('clientId', String(cfg.client_id || ''));
+        u.searchParams.set('dsid', String(cfg.dsid || ''));
+        return u.toString();
+    };
+    const call = async (action) => {
+        const r = await fetch(mk(action), { method: 'POST', credentials: 'include' });
+        return r;
+    };
     try {
-        const v = await fetch('%s', { method: 'POST', credentials: 'include',
-            headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        if (v.status !== 200) return { error: 'validate_' + v.status };
-        const vj = await v.json();
-        const ds = (vj && vj.dsInfo) || {};
-        const url = new URL(cfg.endpoint);
-        url.searchParams.set('clientBuildNumber', String(cfg.client_build_number));
-        url.searchParams.set('clientId', ds.aDsID || '');
-        url.searchParams.set('dsid', ds.dsid || '');
-        const r = await fetch(url.toString(), { credentials: 'include' });
+        let r = await call('refreshClient');
+        if (r.status === 421) {
+            const init = await call('initClient');
+            if (init.ok) r = await call('refreshClient');
+        }
         if (!r.ok) return { error: 'refresh_' + r.status };
         const j = await r.json();
         const apps = (j && j.apps) || {};
@@ -408,7 +410,7 @@ _FETCH_JS = """async (cfg) => {
     } catch (e) {
         return { error: String(e) };
     }
-}""" % VALIDATE_URL
+}"""
 
 
 def poll_once(page, fmip_cfg: dict) -> dict:
@@ -976,7 +978,7 @@ def cmd_run(args) -> int:
             result = poll_once(page, fmip)
             if result.get("error"):
                 err = str(result["error"])
-                if "validate_4" in err or "refresh_4" in err or "validate_-1" in err:
+                if "refresh_4" in err or "refresh_-1" in err:
                     log.warning("Auth error during poll: %s", err)
                     write_status("needs_login", base, last_error=err)
                     toast("FindMy Keeper", "FMIP trả lỗi xác thực — chạy 'keeper.py renew'.")
