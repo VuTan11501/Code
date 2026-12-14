@@ -335,26 +335,51 @@ def wait_for_session_page(base: Path = BASE):
         page = ctx.new_page()
         page.goto(FINDMY_URL, wait_until="domcontentloaded", timeout=60_000)
     page.set_default_timeout(30_000)
+    # Watch the app's own FMIP traffic: the basis for session_is_live().
+    try:
+        page.on("response", _fmip_watch_handler)
+    except Exception:
+        pass
     return pw, browser, page
 
 
 # ─── Session & FMIP polling ───────────────────────────────────────────────
+# Live signal = the app's OWN refreshClient calls succeeding recently.
+# Diagnosis 2026-12-14: (1) synthetic /validate fetches never return 200
+# (app calls carry clientId/requestId params); (2) the sign-in iframe is
+# ALWAYS in the DOM (hidden when authenticated) so presence checks lie;
+# (3) the FMIP session dies ~90s after login regardless — whether merely
+# ATTACHING Playwright/CDP is the killer is what probe_survival.py tests.
+_FMIP_WATCH = {"last_ok": 0.0}
 
-def session_is_live(page) -> bool:
-    """Live == no idmsa sign-in iframe inside the Find app page.
 
-    Diagnosis 2026-12-14 (two real logins): synthetic /validate fetches
-    never returned 200 (app calls carry clientId/requestId params; ours
-    didn't — and the malformed polls may themselves poison the session,
-    which died ~1 min after login both times while the X_APPLE_WEB_KB trust
-    cookie persisted). The iframe signal needs ZERO extra requests and
-    matches exactly what the user sees: sign-in iframe present == signed
-    out. Server-side truth comes from refreshClient statuses in poll_once.
-    """
+def _fmip_watch_handler(resp) -> None:
     try:
-        return not page.evaluate(
-            """() => !!document.querySelector('iframe[src*="idmsa.apple.com"]')"""
-        )
+        if "refreshClient" in resp.url and resp.status == 200:
+            _FMIP_WATCH["last_ok"] = time.time()
+    except Exception:
+        pass
+
+
+def session_is_live(page=None) -> bool:
+    """Live == the idmsa sign-in iframe is absent or HIDDEN.
+
+    Diagnosis 2026-12-14 (three logins + survival experiment): the sign-in
+    iframe is always in the DOM (hidden via visibility once authenticated),
+    so presence checks lie. Visibility is the truthful signal — BUT the
+    survival experiment proved that merely STAYING ATTACHED via
+    Playwright/CDP kills the FMIP session in ~90s (6-min no-attach control
+    survived fine). Prefer poll_once()'s refreshClient status as truth in
+    the daemon; this helper is only a convenience for setup/door flows."""
+    try:
+        return page.evaluate("""() => {
+            const f = document.querySelector('iframe[src*="idmsa.apple.com"]');
+            if (!f) return true;
+            const cs = getComputedStyle(f);
+            const r = f.getBoundingClientRect();
+            return cs.visibility === 'hidden' || cs.display === 'none'
+                || (r.width === 0 && r.height === 0);
+        }""")
     except Exception:
         return False
 
@@ -381,7 +406,7 @@ _FETCH_JS = """async (cfg) => {
     };
     try {
         let r = await call('refreshClient');
-        if (r.status === 421) {
+        if (r.status === 421 || r.status === 450) {
             const init = await call('initClient');
             if (init.ok) r = await call('refreshClient');
         }
@@ -419,9 +444,12 @@ _FETCH_JS = """async (cfg) => {
 def poll_once(page, fmip_cfg: dict) -> dict:
     """One FMIP round-trip. Returns {devices:[...]} or {error:...}."""
     try:
-        return page.evaluate(_FETCH_JS, fmip_cfg)
+        res = page.evaluate(_FETCH_JS, fmip_cfg)
     except Exception as e:  # navigation died, CDP hiccup, timeout…
         return {"error": f"evaluate: {e}"}
+    if isinstance(res, dict) and not res.get("error"):
+        _FMIP_WATCH["last_ok"] = time.time()
+    return res
 
 
 def _norm_device(raw: dict) -> dict:
