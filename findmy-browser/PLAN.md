@@ -1,14 +1,16 @@
 # FindMy Browser Keeper — Implementation Plan
 
 Mục tiêu: duy trì một phiên đăng nhập iCloud **bền** trên máy PC này, đủ để đọc vị
-trí Find My (FMIP) theo lịch mà **không lưu mật khẩu Apple ID và không nhập mã 2FA**
-khi gia hạn — dùng passkey Windows Hello thay thế.
+trí Find My (FMIP) theo lịch mà **không lưu mật khẩu Apple ID ở bất kỳ đâu và
+không nhập mã 2FA khi gia hạn**.
 
 Hai tiêu chí nghiệm thu cấp độ dự án (từ 2026-12-13):
 
 1. Apple không revoke session (kỷ luật dấu chân "người thật").
-2. Không phải đăng nhập lại nhiều — kỳ vọng thực tế tối đa: ~90 ngày/lần, mỗi lần
-   chỉ chạm Windows Hello vài giây. Trần 90 ngày do Apple đặt, không thể phá.
+2. Không phải đăng nhập lại nhiều — kỳ vọng thực tế tối đa: ~90 ngày/lần. Trần
+   90 ngày do Apple đặt, không thể phá. Máy này **không có Windows Hello**
+   (xác nhận 2026-12-14) nên passkey không dùng được ở đây; đường gia hạn chuẩn
+   là mật khẩu thật qua login-door (browser đã trust → không cần mã 2FA).
 
 State/data **chỉ ở local** giai đoạn này (chưa đụng PWA/Gist).
 
@@ -47,6 +49,12 @@ Bất biến an toàn (cấm vi phạm):
 
 ## Trạng thái triển khai
 
+- **2026-12-14 — Login door + đường mật khẩu (máy không có Windows Hello)**:
+  `keeper.py login-door [--tunnel]` — driver từ xa qua screenshot/input
+  forwarding (CDP), tự đóng khi phiên sống; người dùng gõ mật khẩu thật +
+  mã 2FA (passkey không dùng được khi máy không có Windows Hello — xác nhận
+  2026-12-14). Cloudflare quick tunnel qua `cloudflared` phơi door ra
+  internet với token capability-URL. Sau trust, gia hạn chỉ cần mật khẩu.
 - **2026-12-13 — Phase 1 skeleton đã commit** (trừ thao tác đăng nhập passkey
   do người dùng tự làm sau): `keeper.py` (setup/run/renew/status),
   `probe_traffic.py` (Phase 0a), `devices.example.json`,

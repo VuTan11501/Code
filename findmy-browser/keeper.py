@@ -27,15 +27,23 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
+import queue
+import re
+import secrets
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 # ─── Paths & constants ────────────────────────────────────────────────────
@@ -136,6 +144,19 @@ def parse_apple_time(ms: int | None) -> str:
         return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).isoformat()
     except (ValueError, OSError, OverflowError):
         return ""
+
+
+def scale_coords(rx: float, ry: float, width: int, height: int) -> tuple:
+    """Door-page click ratios (0..1 of the displayed screenshot) → page
+    pixel coordinates. Screenshot pixels == CSS pixels at scale 1."""
+    def clamp(v: float) -> float:
+        return 0.0 if v < 0 else 1.0 if v > 1 else float(v)
+    return round(clamp(rx) * width), round(clamp(ry) * height)
+
+
+def _door_token_ok(provided: str, expected: str) -> bool:
+    """Constant-time token check for the login door (no timing oracle)."""
+    return bool(expected) and hmac.compare_digest(provided or "", expected)
 
 
 # ─── State / config IO ────────────────────────────────────────────────────
@@ -315,19 +336,36 @@ def wait_for_session_page(base: Path = BASE):
 # ─── Session & FMIP polling ───────────────────────────────────────────────
 
 def session_is_live(page) -> bool:
-    """200 from /setup/ws/1/validate inside the icloud.com origin == trusted
-    web session alive. Cross-origin (sign-in page) → fetch fails → False."""
+    """Live == (a) no idmsa sign-in iframe in the Find app AND (b) POST
+    /setup/ws/1/validate returns 200 from inside the icloud.com origin.
+
+    Diagnosis 2026-12-14 (first real login): the old GET-based check NEVER
+    fired even while the user was visibly signed in (validate wants POST,
+    as pyicloud uses), and the FMIP web session itself died ~1 min after
+    login while the trust cookie (X_APPLE_WEB_KB-*) persisted. The iframe
+    signal is zero-cost (no extra requests) and matches what the user sees;
+    POST validate confirms server-side. Probe (`setup --probe`) captures
+    the exact death moment on the next login — see PLAN Phase 0."""
     try:
-        status = page.evaluate(
+        res = page.evaluate(
             """async (url) => {
+                const hasSigninIframe = !!document.querySelector(
+                    'iframe[src*="idmsa.apple.com"]');
+                let status = -1;
                 try {
-                    const r = await fetch(url, { credentials: 'include' });
-                    return r.status;
-                } catch (e) { return -1; }
+                    const r = await fetch(url, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}',
+                    });
+                    status = r.status;
+                } catch (e) { status = -1; }
+                return { hasSigninIframe, status };
             }""",
             VALIDATE_URL,
         )
-        return int(status) == 200
+        return (not res.get("hasSigninIframe")) and int(res.get("status", -1)) == 200
     except Exception:
         return False
 
@@ -335,7 +373,8 @@ def session_is_live(page) -> bool:
 # Executed inside the page: validate → build refreshClient URL → parse devices.
 _FETCH_JS = """async (cfg) => {
     try {
-        const v = await fetch('%s', { credentials: 'include' });
+        const v = await fetch('%s', { method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' }, body: '{}' });
         if (v.status !== 200) return { error: 'validate_' + v.status };
         const vj = await v.json();
         const ds = (vj && vj.dsInfo) || {};
@@ -461,6 +500,331 @@ def toast(title: str, body: str) -> None:
 
 # ─── Commands ─────────────────────────────────────────────────────────────
 
+# ─── Login door (remote sign-in without sitting at this PC) ───────────────
+# Streams screenshots of the keeper's Chrome page to the user's browser and
+# forwards mouse/keyboard back via CDP. Used when the user is away (e.g.
+# SSH via Terminus) and cannot touch this machine's keyboard — Windows
+# Hello biometrics are local-only, so the remote path is: type the Apple ID
+# password + the 6-digit code from the iPhone, tick "Trust this browser".
+# Playwright's sync API is single-threaded, so HTTP handler threads never
+# touch the page directly: they enqueue work that the main thread pumps.
+
+class _DoorBridge:
+    """Queue bridge: HTTP threads submit page actions; the main thread
+    (door loop) executes them via pump()."""
+
+    def __init__(self, page):
+        self.page = page
+        self.q: queue.Queue = queue.Queue()
+
+    def call(self, fn, timeout: float = 30.0):
+        ev = threading.Event()
+        box: dict = {}
+        self.q.put((fn, ev, box))
+        if not ev.wait(timeout):
+            raise TimeoutError("door bridge pump timeout")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def pump_once(self, timeout: float = 0.05) -> bool:
+        try:
+            fn, ev, box = self.q.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        try:
+            box["result"] = fn(self.page)
+        except Exception as e:  # page-level errors go back to the caller
+            box["error"] = e
+        finally:
+            ev.set()
+        return True
+
+
+_DOOR_HTML = """<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FindMy Login Door</title>
+<style>
+  body{margin:0;background:#111;color:#eee;font-family:system-ui,sans-serif}
+  #bar{position:sticky;top:0;background:#222;padding:8px 12px;font-size:14px;z-index:2}
+  #shot{width:100%;height:auto;display:block;cursor:pointer}
+  #fbwrap{position:sticky;bottom:0;background:#222;padding:8px 12px}
+  input{width:62%;padding:8px;font-size:16px} button{padding:8px 12px;font-size:14px}
+</style>
+<div id="bar">🖥️ Chrome trên PC của bạn — bấm vào ảnh để click, gõ phím sẽ chuyển tới trang iCloud.
+  <span id="st">…</span></div>
+<img id="shot" alt="screenshot">
+<div id="fbwrap"><input id="fb" placeholder="Ô gõ dự phòng: nhập rồi Enter…">
+<button id="paste">Dán từ clipboard</button></div>
+<script>
+const T = new URLSearchParams(location.search).get('t');
+const img = document.getElementById('shot'), st = document.getElementById('st');
+function post(path, body){ return fetch(path + '?t=' + T, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}); }
+function pollShot(){ img.src = '/shot?t=' + T + '&r=' + Date.now(); }
+setInterval(pollShot, 700); pollShot();
+setInterval(async () => { try { const r = await (await fetch('/status?t=' + T)).json();
+  st.textContent = r.live ? '✅ ĐÃ ĐĂNG NHẬP — door sẽ tự đóng' : ('Trang: ' + r.url); } catch(e){} }, 3000);
+img.addEventListener('click', async e => {
+  const r = img.getBoundingClientRect();
+  await post('/mouse', {rx:(e.clientX-r.left)/r.width, ry:(e.clientY-r.top)/r.height});
+  pollShot();
+});
+let buf = '', timer = null;
+const specials = {Enter:1,Backspace:1,Tab:1,Escape:1,ArrowLeft:1,ArrowRight:1,ArrowUp:1,ArrowDown:1,Delete:1};
+document.addEventListener('keydown', e => {
+  if (document.activeElement === document.getElementById('fb')) return;
+  if (specials[e.key]) { e.preventDefault(); clearTimeout(timer); buf = '';
+    post('/key', {key: e.key}); return; }
+  if (e.key.length === 1) { buf += e.key; clearTimeout(timer);
+    timer = setTimeout(() => { post('/type', {text: buf}); buf = ''; }, 180); }
+});
+const fb = document.getElementById('fb');
+fb.addEventListener('keydown', e => { if (e.key === 'Enter') { const v = fb.value; fb.value = '';
+  if (v) post('/type', {text: v}); }});
+document.getElementById('paste').onclick = async () => {
+  try { const t = await navigator.clipboard.readText();
+    if (t) await post('/type', {text: t}); }
+  catch(e){ st.textContent = 'Clipboard bị chặn — dán vào ô dự phòng.'; } };
+</script>"""
+
+
+def _make_door_handler(bridge: _DoorBridge, token: str):
+    class DoorHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # keep console clean
+            pass
+
+        def _tok_ok(self, qs) -> bool:
+            provided = (qs.get("t") or [""])[0] or self.headers.get("X-Door-Token", "")
+            return _door_token_ok(provided, token)
+
+        def _send(self, code: int, body, ctype: str = "application/json"):
+            data = body if isinstance(body, (bytes, bytearray)) \
+                else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json_body(self) -> dict:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n) or b"{}") if n else {}
+            except Exception:
+                return {}
+
+        def do_GET(self):
+            u = urlsplit(self.path)
+            qs = parse_qs(u.query)
+            if not self._tok_ok(qs):
+                return self._send(403, {"error": "bad token"})
+            if u.path == "/shot":
+                try:
+                    shot = bridge.call(lambda p: p.screenshot(type="jpeg", quality=50))
+                except Exception as e:
+                    return self._send(500, {"error": str(e)})
+                return self._send(200, shot, "image/jpeg")
+            if u.path == "/status":
+                try:
+                    live, url = bridge.call(lambda p: (session_is_live(p), p.url))
+                except Exception as e:
+                    live, url = False, str(e)
+                return self._send(200, {"live": live, "url": url})
+            if u.path in ("/", "/index.html"):
+                return self._send(200, _DOOR_HTML.encode("utf-8"),
+                                  "text/html; charset=utf-8")
+            return self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            u = urlsplit(self.path)
+            qs = parse_qs(u.query)
+            if not self._tok_ok(qs):
+                return self._send(403, {"error": "bad token"})
+            body = self._json_body()
+            try:
+                if u.path == "/mouse":
+                    rx = float(body.get("rx", 0))
+                    ry = float(body.get("ry", 0))
+                    def act(p):
+                        vs = p.viewport_size or {"width": 1280, "height": 720}
+                        x, y = scale_coords(rx, ry, vs["width"], vs["height"])
+                        p.mouse.click(x, y)
+                    bridge.call(act)
+                elif u.path == "/type":
+                    text = str(body.get("text", ""))[:500]
+                    if text:
+                        bridge.call(lambda p: p.keyboard.type(text, delay=15))
+                elif u.path == "/key":
+                    bridge.call(lambda p: p.keyboard.press(str(body.get("key", "Enter"))))
+                else:
+                    return self._send(404, {"error": "not found"})
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
+            return self._send(200, {"ok": True})
+
+    return DoorHandler
+
+
+def find_cloudflared() -> str | None:
+    """PATH lookup, plus the standard MSI install locations (winget's
+    install does not always refresh PATH for already-running parents)."""
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    for root_name in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        p = Path(os.environ.get(root_name, "")) / "cloudflared" / "cloudflared.exe"
+        if p.exists():
+            return str(p)
+    return None
+
+
+def _start_tunnel(port: int, attempts: int = 3, wait_s: float = 150.0):
+    """cloudflared quick tunnel → (proc, public_url|None).
+
+    trycloudflare rate-limits tunnel creation per egress IP (HTTP 429 —
+    observed on this machine 2026-12-14), so retry with backoff instead of
+    failing on the first 429. The URL is a capability URL (random
+    subdomain) — treat it like a password."""
+    exe = find_cloudflared()
+    if not exe:
+        raise FileNotFoundError(
+            "cloudflared not found — cài: winget install --id Cloudflare.cloudflared -e")
+    deadline = time.time() + wait_s
+    last_proc = None
+    for attempt in range(1, attempts + 1):
+        proc = subprocess.Popen(
+            [exe, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace", bufsize=1,
+        )
+        last_proc = proc
+        state = {"url": None, "rate_limited": False}
+
+        def reader(p=proc, st=state):
+            try:
+                for line in iter(p.stdout.readline, ""):  # type: ignore[union-attr]
+                    if "429" in line or "Tunnelstore request failed" in line:
+                        st["rate_limited"] = True
+                    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
+                    if m and not st["url"]:
+                        st["url"] = m.group(0)
+            except Exception:
+                pass
+
+        threading.Thread(target=reader, daemon=True).start()
+        while time.time() < deadline and not state["url"]:
+            if proc.poll() is not None:
+                break
+            if state["rate_limited"]:
+                break
+            time.sleep(0.3)
+        if state["url"]:
+            return proc, state["url"]
+        # failed attempt: kill it, back off, retry (429 clears unpredictably)
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        left = deadline - time.time()
+        if left <= 5 or attempt == attempts:
+            break
+        backoff = min(20 * attempt, left - 2)
+        log.warning("quick tunnel attempt %d failed (429?) — retry sau %.0fs", attempt, backoff)
+        time.sleep(max(backoff, 1))
+    return last_proc, None
+
+
+def cmd_login_door(args) -> int:
+    """Remote sign-in door: streams the keeper Chrome page to the user's
+    browser (locally or via Cloudflare quick tunnel) and forwards input.
+    Auto-closes as soon as the iCloud session is live — the user just types
+    the Apple ID password + 2FA code from their phone into the door."""
+    base = ensure_dirs()
+    _setup_logging(base)
+    try:
+        acquire_lock(base)
+    except LockHeld as e:
+        print(f"✗ {e} — dừng daemon trước khi mở door.")
+        return 1
+    _install_signal_handlers()
+
+    launched = None
+    pw = browser = None
+    server = None
+    tunnel_proc = None
+    try:
+        if not cdp_ready():
+            launched = spawn_chrome(headed=False)
+        pw, browser, page = wait_for_session_page(base)
+        bridge = _DoorBridge(page)
+        token = secrets.token_urlsafe(24)
+
+        if args.public_url:
+            # Tunnel managed externally (named tunnel run separately, or any
+            # other HTTPS front door) — the door just prints this address.
+            pub = args.public_url.rstrip("/")
+        elif args.tunnel:
+            tunnel_proc, pub = _start_tunnel(args.port)
+            if not pub:
+                print("✗ cloudflared quick tunnel không tạo được URL (thường do 429 rate-limit ở IP này).")
+                print("  Cách khác: tạo named tunnel một lần (xem README) rồi chạy với")
+                print("  --public-url https://door.example.com của bạn.")
+                return 2
+        else:
+            pub = f"http://127.0.0.1:{args.port}"
+
+        server = ThreadingHTTPServer(("127.0.0.1", args.port),
+                                     _make_door_handler(bridge, token))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        print("\n=== FindMy Login Door ===")
+        print(f"Mở link này trên trình duyệt của bạn (điện thoại/laptop):\n\n  {pub}/?t={token}\n")
+        print("• Đăng nhập iCloud: nhập Apple ID + MẬT KHẨU THẬT (không phải")
+        print("  app-specific password) → mã 2FA từ iPhone → tick 'Trust this browser'.")
+        print("• Không có Windows Hello trên máy này: passkey không dùng được,")
+        print("  đường mật khẩu + mã là đường chuẩn cho door.")
+        print(("• Door tự đóng ngay khi đăng nhập xong (tối đa %g phút). Ai có link"
+               " + token đều điều khiển được Chrome — chỉ chia sẻ link này cho chính bạn.\n")
+              % args.minutes)
+        toast("FindMy Keeper", "Login door đang mở — đăng nhập iCloud qua link trong terminal.")
+
+        deadline = time.time() + args.minutes * 60
+        last_check = 0.0
+        while time.time() < deadline:
+            bridge.pump_once(timeout=0.1)
+            if time.time() - last_check >= 3:
+                last_check = time.time()
+                if session_is_live(page):
+                    print("✅ Phiên iCloud đã sẵn sàng — door đóng, chạy 'keeper.py run' để poll.")
+                    write_status("ready", base)
+                    toast("FindMy Keeper", "Đăng nhập từ xa thành công. Chạy keeper.py run.")
+                    break
+        else:
+            print("⏰ Door hết giờ mà chưa đăng nhập xong — mở lại khi sẵn sàng.")
+    except KeyboardInterrupt:
+        print("\nĐã đóng door theo yêu cầu.")
+    finally:
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+        if tunnel_proc is not None and tunnel_proc.poll() is None:
+            tunnel_proc.terminate()
+        if pw is not None:
+            # Detach only — Chrome stays up with the trusted session so the
+            # next `keeper.py run` attaches straight to it.
+            _teardown(pw, browser, None)
+        release_lock(base)
+    return 0
+
+
 def cmd_setup(args) -> int:
     """Open a HEADED window; the user signs in with a passkey themselves.
     The script never touches credentials — it only waits for the session."""
@@ -477,25 +841,78 @@ def cmd_setup(args) -> int:
         if not cdp_ready():
             launched = spawn_chrome(headed=True)
         pw, browser, page = wait_for_session_page(base)
+        if getattr(args, "probe", False):
+            probe_file = base / "state" / "fmip_capture.jsonl"
+            seen_paths: set = set()
+
+            def _on_resp(resp, _file=probe_file, _seen=seen_paths):
+                try:
+                    url = resp.url
+                except Exception:
+                    return
+                if not any(k in url for k in ("fmip", "icloud.com", "appleid.apple.com",
+                                              "setup.icloud", "idmsa.apple.com")):
+                    return
+                is_fmip = "fmip" in url or "validate" in url or "refreshClient" in url
+                key = (resp.request.method, url.split("?")[0])
+                if not is_fmip and key in _seen:
+                    return
+                _seen.add(key)
+                rec = {"t": datetime.now().isoformat(timespec="seconds"),
+                       "method": resp.request.method, "status": resp.status,
+                       "url": url[:500]}
+                try:
+                    with _file.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
+
+            page.on("response", _on_resp)
+            print(f"→ Probe ON: ghi traffic vào {probe_file}")
         print("\n=== FindMy Keeper — đăng nhập ===")
-        print("1. Trong cửa sổ Chrome vừa mở, đăng nhập iCloud bằng PASSKEY")
-        print("   (Sign in with a passkey → Windows Hello).")
+        print("1. Trong cửa sổ Chrome vừa mở, đăng nhập iCloud:")
+        print("   - Có Windows Hello: chọn 'Sign in with a passkey'.")
+        print("   - Không có: nhập Apple ID + MẬT KHẨU THẬT + mã 2FA từ iPhone")
+        print("     (app-specific password KHÔNG dùng được cho web sign-in).")
+        print("   Hoặc không cần ngồi tại máy: 'keeper.py login-door --tunnel'.")
         print("2. QUAN TRỌNG: tick 'Trust this browser' khi Apple hỏi.")
         print("3. Script tự phát hiện khi đăng nhập xong — không cần bấm gì thêm.")
         print("   (Chờ tối đa %ds…)\n" % args.wait)
         deadline = time.time() + args.wait
         last_log = 0.0
+        live_since: float | None = None
+        observe = getattr(args, "observe", 0) or 0
         while time.time() < deadline:
-            if session_is_live(page):
+            live = session_is_live(page)
+            now_t = time.time()
+            if live and live_since is None:
+                live_since = now_t
                 print("✅ Phiên iCloud đã sẵn sàng (trusted web session).")
                 write_status("ready", base)
                 toast("FindMy Keeper", "Đăng nhập iCloud thành công — chạy 'keeper.py run' để bắt đầu poll.")
-                input("Nhấn Enter để đóng cửa sổ Chrome (profile vẫn được giữ)… ")
-                break
-            if time.time() - last_log > 15:
+                if not observe:
+                    if sys.stdin.isatty():
+                        try:
+                            input("Nhấn Enter để đóng cửa sổ Chrome (profile vẫn được giữ)… ")
+                        except EOFError:
+                            pass
+                    else:
+                        print("→ Phiên đã sẵn sàng. Chrome sẽ đóng (profile/session được giữ trên đĩa).")
+                    break
+                print(f"→ Observe mode: theo dõi phiên trong {observe}s (đo tuổi thọ phiên)…")
+            if live_since is not None:
+                if not live:
+                    died_after = now_t - live_since
+                    print(f"⚠ Session died after {died_after:.0f}s — xem fmip_capture.jsonl để biết endpoint nào trả lỗi cuối.")
+                    write_status("needs_login", base, last_error=f"died_after_{died_after:.0f}s")
+                    break
+                if observe and now_t - live_since >= observe:
+                    print(f"✅ Session survived observation window ({observe}s) — phiên bền.")
+                    break
+            elif now_t - last_log > 15:
                 log.info("Waiting for sign-in…")
-                last_log = time.time()
-            time.sleep(5)
+                last_log = now_t
+            time.sleep(15)
         else:
             print("⏰ Hết thời gian chờ — chưa thấy phiên iCloud. Chạy lại 'setup'.")
     except KeyboardInterrupt:
@@ -674,14 +1091,30 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_setup = sub.add_parser("setup", help="headed passkey login (user does the sign-in)")
     p_setup.add_argument("--wait", type=int, default=600, help="seconds to wait for sign-in")
+    p_setup.add_argument("--probe", action="store_true",
+                         help="capture FMIP/auth traffic to state/fmip_capture.jsonl during sign-in")
+    p_setup.add_argument("--observe", type=int, default=0,
+                         help="after sign-in detected, keep observing this many seconds (session-lifetime diagnostic)")
     p_setup.set_defaults(fn=cmd_setup)
     p_renew = sub.add_parser("renew", help="alias of setup — re-auth after NEEDS_LOGIN")
     p_renew.add_argument("--wait", type=int, default=600)
+    p_renew.add_argument("--probe", action="store_true")
+    p_renew.add_argument("--observe", type=int, default=0)
     p_renew.set_defaults(fn=cmd_setup)
     p_run = sub.add_parser("run", help="headless daemon (Task Scheduler)")
     p_run.set_defaults(fn=cmd_run)
     p_status = sub.add_parser("status", help="print status/location/log tail")
     p_status.set_defaults(fn=cmd_status)
+    p_door = sub.add_parser("login-door",
+                            help="remote sign-in: browser-stream door (password + 2FA typed by user)")
+    p_door.add_argument("--port", type=int, default=8765)
+    p_door.add_argument("--minutes", type=float, default=20.0,
+                        help="auto-close after N minutes (default 20)")
+    p_door.add_argument("--tunnel", action="store_true",
+                        help="expose via Cloudflare quick tunnel (needs cloudflared; may 429-rate-limit)")
+    p_door.add_argument("--public-url", default="",
+                        help="public base URL of an externally managed tunnel (named tunnel); overrides --tunnel")
+    p_door.set_defaults(fn=cmd_login_door)
     args = ap.parse_args(argv)
     _setup_logging(BASE)
     return args.fn(args)

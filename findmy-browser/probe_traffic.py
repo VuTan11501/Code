@@ -81,7 +81,11 @@ def main(argv=None) -> int:
         if not any(k in url for k in ("fmip", "icloud.com", "appleid.apple.com", "setup.icloud")):
             return
         key = (resp.request.method, url.split("?")[0])
-        if key in seen:  # dedupe per-path; keep first occurrence + statuses
+        # FMIP/auth endpoints: record EVERY occurrence (need the timeline of
+        # validate/refreshClient statuses to see the moment a session dies);
+        # static assets: dedupe per path.
+        is_fmip = "fmip" in url or "validate" in url or "refreshClient" in url
+        if not is_fmip and key in seen:
             return
         seen.add(key)
         rec = {

@@ -141,3 +141,20 @@ class TestLock:
         (base / "keeper.lock").write_text(json.dumps({"pid": 4_000_000_001}))
         keeper.acquire_lock(base)  # must not raise
         keeper.release_lock(base)
+
+
+# ─── login door helpers ────────────────────────────────────────────────────
+
+class TestDoorHelpers:
+    def test_scale_coords_maps_ratios_and_clamps(self, keeper):
+        assert keeper.scale_coords(0.0, 0.0, 1280, 720) == (0, 0)
+        assert keeper.scale_coords(1.0, 1.0, 1280, 720) == (1280, 720)
+        assert keeper.scale_coords(0.5, 0.25, 1280, 720) == (640, 180)
+        # out-of-range clicks clamp to the edges instead of clicking outside
+        assert keeper.scale_coords(-0.5, 1.7, 100, 100) == (0, 100)
+
+    def test_door_token_ok(self, keeper):
+        assert keeper._door_token_ok("abc123", "abc123") is True
+        assert keeper._door_token_ok("abc124", "abc123") is False
+        assert keeper._door_token_ok("", "abc123") is False
+        assert keeper._door_token_ok("abc123", "") is False

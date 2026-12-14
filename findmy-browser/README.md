@@ -23,9 +23,31 @@ cd C:\Users\Admin\Desktop\Code\findmy-browser
 python keeper.py setup
 ```
 
-Cửa sổ Chrome mở ra → **bạn tự đăng nhập iCloud bằng passkey (Windows Hello)**
-→ tick **"Trust this browser"**. Script chỉ chờ và xác nhận phiên sống —
-nó không bao giờ xin hay lưu mật khẩu.
+Cửa sổ Chrome mở ra → **bạn tự đăng nhập iCloud** → tick **"Trust this browser"**:
+- Máy có Windows Hello: "Sign in with a passkey".
+- Máy **không có** Windows Hello: nhập Apple ID + mật khẩu thật + mã 2FA từ
+  iPhone (app-specific password không dùng được cho web sign-in — phải là
+  mật khẩu chính). Script chỉ chờ và xác nhận phiên sống — nó không bao giờ
+  xin hay lưu mật khẩu.
+
+### Đăng nhập từ xa (không cần ngồi trước máy này)
+
+```powershell
+python keeper.py login-door --tunnel
+```
+
+Mở một "login door": Chrome trên máy này hiển thị qua luồng ảnh tới trình
+duyệt của bạn (điện thoại/laptop, qua Cloudflare quick tunnel), bạn click/gõ
+bình thường để nhập mật khẩu + mã 2FA, tick "Trust this browser". Door tự
+đóng ngay khi phiên sống (tối đa 20 phút mặc định). Link chứa token ngẫu
+nhiên — chỉ chia sẻ cho chính bạn, ai có link đều điều khiển được Chrome
+trong khi door mở. Sau khi door đóng, chạy `keeper.py run` để poll.
+
+Điều kiện: cần `cloudflared` trên PATH cho `--tunnel`
+(`winget install --id Cloudflare.cloudflared -e`); bỏ `--tunnel` nếu chỉ
+dùng trong mạng LAN qua `http://127.0.0.1:8765` trên chính máy này.
+Sau khi trust: các lần đăng nhập lại chỉ cần mật khẩu (browser tin cậy bỏ
+qua bước mã 2FA) — vẫn qua door được.
 
 ## Chạy hằng ngày
 
