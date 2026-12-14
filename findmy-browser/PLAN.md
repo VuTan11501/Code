@@ -49,6 +49,17 @@ Bất biến an toàn (cấm vi phạm):
 
 ## Trạng thái triển khai
 
+- **2026-12-14 — Survival experiment XONG: gắn CDP liên tục giết phiên FMIP.**
+  Login lần 1+2: phiên chết sau ~90s khi Playwright attach liên tục (dù không
+  gửi request tự chế nào). Đối chứng không-attach (`probe_survival.py`):
+  phiên sống trọn 6 phút, `refreshClient` 200 khi attach đúng 1 lần ở cuối.
+  → Daemon **không được attach thường trú**; mô hình ứng viên: attach ngắn
+  vài giây mỗi nhịp poll rồi ngắt (`probe_brief_attach.py` — CHƯA có kết quả,
+  2 lần chạy đều hụt nhịp login của người dùng, chờ chạy lại khi có người trực).
+  Detector theo iframe: iframe đăng nhập **luôn nằm trong DOM** (ẩn khi đã
+  login) — chỉ có visibility/refreshClient-200 mới là tín hiệu thật.
+  Cookie trust `X_APPLE_WEB_KB-*` được cấp thành công từ lần login đầu
+  confirmed qua Cookies DB (persistent, hết hạn ~02/2027).
 - **2026-12-14 — Login door + đường mật khẩu (máy không có Windows Hello)**:
   `keeper.py login-door [--tunnel]` — driver từ xa qua screenshot/input
   forwarding (CDP), tự đóng khi phiên sống; người dùng gõ mật khẩu thật +
