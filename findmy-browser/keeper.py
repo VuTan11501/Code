@@ -297,9 +297,12 @@ def cdp_ready(port: int = CDP_PORT, timeout: float = 2.0) -> bool:
         return False
 
 
-def spawn_chrome(headed: bool = True, port: int = CDP_PORT) -> subprocess.Popen:
+def spawn_chrome(headed: bool = True, port: int = CDP_PORT, offscreen: bool = False) -> subprocess.Popen:
     """Spawn Chrome with MINIMAL flags (PLAN: no automation flags — Apple
-    binds the session to an ordinary Chrome fingerprint)."""
+    binds the session to an ordinary Chrome fingerprint).
+    offscreen=True parks the headed window far off-screen: the window
+    exists (FMIP app timers/page behave like a real headed tab — proven
+    by the brief-attach experiment) without covering the desktop."""
     chrome = find_chrome()
     args = [
         chrome,
@@ -310,6 +313,8 @@ def spawn_chrome(headed: bool = True, port: int = CDP_PORT) -> subprocess.Popen:
     ]
     if not headed:
         args.append("--headless=new")
+    elif offscreen:
+        args += ["--window-position=-32000,-32000", "--window-size=1280,800"]
     log.info("Spawning Chrome: %s", " ".join(args[1:]))
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.time() + 30
@@ -405,10 +410,18 @@ _FETCH_JS = """async (cfg) => {
         return r;
     };
     try {
-        let r = await call('refreshClient');
-        if (r.status === 421 || r.status === 450) {
-            const init = await call('initClient');
-            if (init.ok) r = await call('refreshClient');
+        let r = null;
+        // Fresh headless page: the app still has to run accountLogin +
+        // initClient itself before refreshClient works (observed 450 when
+        // racing it). Retry with backoff until the app session is ready.
+        for (let attempt = 0; attempt < 6; attempt++) {
+            r = await call('refreshClient');
+            if (r.status === 421 || r.status === 450) {
+                const init = await call('initClient');
+                if (init.ok) r = await call('refreshClient');
+            }
+            if (r.ok) break;
+            if (attempt < 5) await new Promise(res => setTimeout(res, 5000));
         }
         if (!r.ok) {
             const body = await r.text().catch(() => '');
@@ -793,7 +806,7 @@ def cmd_login_door(args) -> int:
     tunnel_proc = None
     try:
         if not cdp_ready():
-            launched = spawn_chrome(headed=False)
+            launched = spawn_chrome(headed=True, offscreen=True)
         pw, browser, page = wait_for_session_page(base)
         bridge = _DoorBridge(page)
         token = secrets.token_urlsafe(24)
@@ -874,6 +887,8 @@ def cmd_setup(args) -> int:
         if not cdp_ready():
             launched = spawn_chrome(headed=True)
         pw, browser, page = wait_for_session_page(base)
+        if launched is None:
+            _bring_onscreen(browser, page)  # daemon's offscreen window → visible for login
         if getattr(args, "probe", False):
             probe_file = base / "state" / "fmip_capture.jsonl"
             seen_paths: set = set()
@@ -966,9 +981,30 @@ def cmd_setup(args) -> int:
         print("\nĐã dừng theo yêu cầu.")
     finally:
         if pw is not None:
-            _teardown(pw, browser, launched)
+            # Detach ONLY — never terminate Chrome here. The FMIP session
+            # lives in this Chrome process (title-watch experiment
+            # 2026-12-16: a fresh Chrome does NOT restore the session);
+            # the daemon attaches briefly to this same process forever.
+            _teardown(pw, browser, None)
         release_lock(base)
     return 0
+
+
+def _bring_onscreen(browser, page) -> None:
+    """Move an offscreen keeper window back on-screen (setup/renew)."""
+    try:
+        page_cdp = page.context.new_cdp_session(page)
+        target_id = page_cdp.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+        bcdp = browser.new_browser_cdp_session()
+        wid = bcdp.send("Browser.getWindowForTarget", {"targetId": target_id})["windowId"]
+        bcdp.send("Browser.setWindowBounds", {
+            "windowId": wid,
+            "bounds": {"left": 80, "top": 80, "width": 1280, "height": 800,
+                       "windowState": "normal"},
+        })
+        page.bring_to_front()
+    except Exception:
+        pass
 
 
 def _brief_poll(fmip_cfg: dict) -> dict:
@@ -1021,7 +1057,7 @@ def cmd_run(args) -> int:
         write_status("starting", base)
         while True:
             if not cdp_ready():
-                launched = spawn_chrome(headed=False)
+                launched = spawn_chrome(headed=True, offscreen=True)
             try:
                 result = _brief_poll(fmip)
             except Exception as e:
