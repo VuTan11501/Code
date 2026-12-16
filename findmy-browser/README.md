@@ -13,7 +13,7 @@ Keeper attach qua CDP, mỗi 15 phút gọi FMIP từ trong trang
 |---|---|
 | `state\location.json` | Vị trí + pin + timestamp gốc Apple của từng thiết bị |
 | `state\history.jsonl` | Lịch sử điểm (xoay 30 ngày) |
-| `state\status.json` | `ok` / `quiet` / `needs_login` / `ready` |
+| `state\status.json` | `ok` / `needs_login` / `ready` / `starting` |
 | `logs\keeper.log` | Log xoay 5MB × 3 |
 
 ## Bắt đầu (một lần)

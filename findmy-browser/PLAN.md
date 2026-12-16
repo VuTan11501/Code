@@ -60,6 +60,11 @@ Bất biến an toàn (cấm vi phạm):
   login) — chỉ có visibility/refreshClient-200 mới là tín hiệu thật.
   Cookie trust `X_APPLE_WEB_KB-*` được cấp thành công từ lần login đầu
   confirmed qua Cookies DB (persistent, hết hạn ~02/2027).
+- **2026-12-16 — Brief-attach SURVIVES (6/6 chu kỳ 200 trong 258s).**
+  Daemon chốt mô hình: Chrome headless thường trú **detached**, mỗi nhịp
+  (300s) attach vài giây gọi `refreshClient` rồi ngắt ngay — nhịp này vừa
+  là keepalive FMIP (idle-expiry 8–17 phút) kể cả qua đêm (bỏ quiet-hours
+  skip ở daemon). `cmd_run` đã tái cấu trúc theo mô hình này.
 - **2026-12-14 — Login door + đường mật khẩu (máy không có Windows Hello)**:
   `keeper.py login-door [--tunnel]` — driver từ xa qua screenshot/input
   forwarding (CDP), tự đóng khi phiên sống; người dùng gõ mật khẩu thật +

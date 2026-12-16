@@ -971,9 +971,35 @@ def cmd_setup(args) -> int:
     return 0
 
 
+def _brief_poll(fmip_cfg: dict) -> dict:
+    """One attach-poll-detach cycle against the resident Chrome.
+
+    Proven necessary 2026-12-14/16: a CONTINUOUS Playwright/CDP attach
+    kills the FMIP session in ~90s; brief attaches (connect, one
+    refreshClient fetch, disconnect) every ~50s survived 6/6 cycles, and
+    a fully detached Chrome survived 6 minutes untouched. The daemon
+    therefore attaches only for the few seconds each poll needs."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = next((p for p in ctx.pages if "icloud.com/find" in p.url), None)
+        if page is None:
+            page = ctx.new_page()
+            page.goto(FINDMY_URL, wait_until="domcontentloaded", timeout=60_000)
+        page.set_default_timeout(30_000)
+        res = poll_once(page, fmip_cfg)
+        browser.close()
+    return res
+
+
 def cmd_run(args) -> int:
-    """Headless daemon. Poll loop; NEEDS_LOGIN waits instead of retrying
-    credentials. Task Scheduler target."""
+    """Headless daemon, brief-attach model (see _brief_poll).
+
+    Chrome stays DETACHED between polls; each cycle attaches for one
+    refreshClient fetch. The 300s cadence doubles as FMIP keepalive
+    (idle expiry ~8-17 min) — including overnight: no quiet-hours skip,
+    brief attach is the minimal-footprint option that survives."""
     base = ensure_dirs()
     _setup_logging(base)
     try:
@@ -984,53 +1010,33 @@ def cmd_run(args) -> int:
 
     fmip = load_fmip_config(base)
     mapping = load_device_mapping(base)
-    _install_signal_handlers()  # early: covers the spawn/attach window too
+    _install_signal_handlers()
     launched = None
-    pw = browser = None
-    interrupted = False
+    prev_state = None
     # EVERYTHING after lock acquisition lives inside this try: an interrupt
-    # during spawn/attach/toast must still run teardown + release the lock
-    # (found by smoke test 2026-12-13: Ctrl+Break during the pre-loop toast
-    # escaped cmd_run and leaked the lock + orphaned Chrome).
+    # during spawn/attach must still terminate our Chrome and free the lock
+    # (found by smoke test 2026-12-13: Ctrl+Break during spawn escaped and
+    # leaked the lock + orphaned Chrome).
     try:
-        if not cdp_ready():
-            launched = spawn_chrome(headed=False)
-        pw, browser, page = wait_for_session_page(base)
-
         write_status("starting", base)
-        if not session_is_live(page):
-            log.warning("No live iCloud session — entering NEEDS_LOGIN wait.")
-            write_status("needs_login", base)
-            toast("FindMy Keeper", "Chưa có phiên iCloud — chạy 'keeper.py renew' (passkey).")
-
         while True:
-            now = datetime.now()
-            if not session_is_live(page):
-                if read_status(base).get("state") != "needs_login":
-                    write_status("needs_login", base)
+            if not cdp_ready():
+                launched = spawn_chrome(headed=False)
+            try:
+                result = _brief_poll(fmip)
+            except Exception as e:
+                result = {"error": f"brief_poll: {e}"}
+            err = str(result.get("error") or "")
+            if result.get("error") and ("refresh_4" in err or "refresh_-1" in err):
+                log.warning("Auth error during poll: %s", err)
+                write_status("needs_login", base, last_error=err)
+                if prev_state != "needs_login":
                     toast("FindMy Keeper", "Phiên iCloud hết hạn — chạy 'keeper.py renew'.")
-                log.info("NEEDS_LOGIN — waiting (no auto-login, by design).")
-                time.sleep(SESSION_RECHECK_SECONDS)
-                continue
-            if read_status(base).get("state") == "needs_login":
-                log.info("Session restored — resuming poll.")
-                toast("FindMy Keeper", "Phiên iCloud hoạt động lại — poll tiếp.")
-            if in_quiet_hours(now.hour, fmip["quiet_start"], fmip["quiet_end"]):
-                wait_s = min(seconds_until_exit_quiet(now.hour, fmip["quiet_start"], fmip["quiet_end"]), 3600)
-                write_status("quiet", base)
-                time.sleep(max(wait_s, 60))
-                continue
-            result = poll_once(page, fmip)
-            if result.get("error"):
-                err = str(result["error"])
-                if "refresh_4" in err or "refresh_-1" in err:
-                    log.warning("Auth error during poll: %s", err)
-                    write_status("needs_login", base, last_error=err)
-                    toast("FindMy Keeper", "FMIP trả lỗi xác thực — chạy 'keeper.py renew'.")
-                    time.sleep(SESSION_RECHECK_SECONDS)
-                    continue
+                prev_state = "needs_login"
+            elif result.get("error"):
                 log.warning("Poll error: %s", err)
                 write_status("ok", base, last_error=err)
+                prev_state = "ok"
             else:
                 devices = result.get("devices", [])
                 record_poll(base, devices, mapping)
@@ -1038,13 +1044,14 @@ def cmd_run(args) -> int:
                              last_poll=datetime.now().isoformat(timespec="seconds"),
                              device_count=len(devices))
                 log.info("Polled %d device(s).", len(devices))
+                if prev_state == "needs_login":
+                    toast("FindMy Keeper", "Phiên iCloud hoạt động lại — poll tiếp.")
+                prev_state = "ok"
             time.sleep(fmip["poll_seconds"])
     except KeyboardInterrupt:
-        interrupted = True
+        pass
     finally:
-        if pw is not None:
-            _teardown(pw, browser, launched, interrupted=interrupted)
-        elif launched is not None and launched.poll() is None:
+        if launched is not None and launched.poll() is None:
             try:
                 launched.terminate()
             except Exception:
