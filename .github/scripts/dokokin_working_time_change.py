@@ -127,31 +127,28 @@ def get_dakoku_record(token, date_str):
     return data
 
 
-def update_working_time(token, payload):
+def update_working_time(token, yearmonth, payload):
     """
     Submit working time change request to DokoKin.
-    
-    Endpoint: POST https://api.fjpservice.com/api/dakoku/{date}/working-time
-    
-    Payload (camelCase + appId — mirrors the PROVEN dakoku write convention
-    from do_dakoku in gh_checkin.py; the working-time endpoint contract has
-    never been exercised in production, so the first real submit is the live
-    test — use DRY_RUN=1 to preview the exact body):
-    {
-      "appId": "com.fjp.portal",
-      "date": "2026-10-11",
-      "employeeId": 8883,
-      "original_end_time": "23:00",
-      "new_end_time": "02:30",
-      "new_end_next_day": true,
-      "reason": "OT not yet reflected in timesheet",
-      "original_start_time": "18:00",   // only when correcting check-in
-      "new_start_time": "17:30"         // only when correcting check-in
-    }
+
+    REAL endpoint, from DokoKin source (FJP.Web.Api DakokuController.
+    SubmitWTCDay -> DakokuService.SubmitDakokuSingleDay):
+        POST https://api.fjpservice.com/api/dakoku/submitWtcDay/{yyyyMM}
+    Body is a DakokuDetailViewModel; the service only reads:
+        workingDate                  "2026-12-23T00:00:00"
+        displayEditStartWorkingTime  "08:53"  (HH:mm, same calendar day)
+        displayEditEndWorkingTime    "19:45"  (HH:mm, same calendar day)
+        reason                       <= 100 chars
+    Behaviour: sets EditStart/EditEndWorkingTime + Status=Submitted on the
+    day's Dakoku row, creating the row when the day has no punches at all
+    (both display times are then required — the service TimeSpan.Parse()es
+    both and swallows the exception, returning Ok() with NO request created
+    if one is missing). Approver is resolved server-side; the change only
+    takes effect after manager approval. Returns 200 with empty body.
+    NOTE: no next-day support — EditEnd is always stored on WorkingDate.
     """
-    date = payload.get("date")
     status, data = http_post(
-        API_BASE + f"dakoku/{date}/working-time",
+        API_BASE + f"dakoku/submitWtcDay/{yearmonth}",
         json_data=payload,
         headers={"Authorization": f"Bearer {token}", "Module": "KINTAI"},
     )
@@ -280,50 +277,68 @@ def main():
                 raise ValueError(
                     f"Corrected span exceeds 24h ({eff_end - eff_start} min) — implausible, refusing")
 
+        # ── Guards from the real service contract ──
+        # Reason > 100 chars is rejected server-side (SubmitDakokuList check;
+        # SingleDay path stores it raw, but keep the same limit).
+        if len(reason) > 100:
+            raise ValueError(f"Reason is {len(reason)} chars; DokoKin limit is 100")
+        # EditEndWorkingTime is always stored on WorkingDate itself — a
+        # next-day checkout (e.g. 03:15) would be stored as 03:15 SAME day,
+        # before check-in. Refuse rather than submit wrong data.
+        if new_end_next_day:
+            raise ValueError(
+                "Next-day checkout is not supported by DokoKin submitWtcDay "
+                "(EditEnd is stored on the working date); refusing to submit")
+        # No-punch day: service creates the row and TimeSpan.Parse()es BOTH
+        # display times, swallowing failures into a silent Ok() no-op.
+        # Require an explicit start when the server has none recorded.
+        eff_new_start = new_start_time or server_original_start
+        if not eff_new_start:
+            raise ValueError(
+                f"No check-in recorded on {date} and no new_start_time given; "
+                "both start and end are required for a no-punch day")
+
         # Step 4: Submit working time change
         log.info("\n[4/5] Submitting working time change request...")
+        # DakokuDetailViewModel fields read by SubmitDakokuSingleDay.
         payload = {
-            # Proven conventions from the live dakoku write API (do_dakoku in
-            # gh_checkin.py): appId + camelCase keys. The working-time
-            # endpoint itself is unexercised in production — first real submit
-            # is the live test; DRY_RUN=1 previews this exact body.
-            "appId": "com.fjp.portal",
-            "date": date,
-            "employeeId": int(employee_id) if str(employee_id).isdigit() else employee_id,
-            "originalEndTime": original_end,
-            "newEndTime": new_end_time,
-            "newEndNextDay": new_end_next_day,
+            "workingDate": f"{date}T00:00:00",
+            "displayEditStartWorkingTime": eff_new_start,
+            "displayEditEndWorkingTime": new_end_time,
             "reason": reason,
         }
-        if new_start_time:
-            payload["originalStartTime"] = server_original_start
-            payload["newStartTime"] = new_start_time
+        yearmonth = date[:4] + date[5:7]
 
         # ── DRY RUN: validate + show the exact payload, no POST, no email ──
         if dry_run:
             log.info("🧪 DRY_RUN=1 — validation passed; skipping POST and email")
+            log.info(f"POST dakoku/submitWtcDay/{yearmonth}")
             log.info("Payload would be:\n" + json.dumps(payload, ensure_ascii=False, indent=2))
             gha_output("status", "dry-run")
             return 0
 
-        result = update_working_time(dokokin_token, payload)
-        log.info(f"✅ Working time changed successfully")
+        result = update_working_time(dokokin_token, yearmonth, payload)
+        log.info("✅ Working time change submitted (Status=Submitted, awaiting approval)")
         log.info(f"   Response: {json.dumps(result, ensure_ascii=False, indent=2)}")
 
-        # Step 5: Return output for workflow
-        new_hours = result.get("new_working_hours", 0)
-        new_gross = result.get("new_gross_yen", 0)
+        # Verify: re-fetch the day and confirm the edit times landed.
+        log.info("\n[5/5] Verifying submitted edit times...")
+        after = get_dakoku_record(dokokin_token, date)
+        log.info(f"Record after submit: {json.dumps(after, ensure_ascii=False, indent=2)}")
+        got_start = after.get("displayEditStartWorkingTime") or ""
+        got_end = after.get("displayEditEndWorkingTime") or ""
+        if got_start != eff_new_start or got_end != new_end_time:
+            raise RuntimeError(
+                f"Submit returned Ok but edit times not reflected "
+                f"(want {eff_new_start}->{new_end_time}, got {got_start!r}->{got_end!r}); "
+                "server may have silently no-oped")
 
         log.info("\n" + "=" * 60)
-        log.info(f"✅ SUCCESS")
-        log.info(f"New working hours: {new_hours}h")
-        log.info(f"Estimated gross: ¥{new_gross:,}" if isinstance(new_gross, int) else f"¥{new_gross}")
+        log.info("✅ SUCCESS — submitted, pending manager approval")
         log.info("=" * 60)
 
         # GitHub Actions outputs
         gha_output("status", "success")
-        gha_output("new_hours", new_hours)
-        gha_output("new_gross", new_gross)
 
         # Send email notification
         body_html = f"""
@@ -337,12 +352,7 @@ def main():
             <p><strong>Next day:</strong> {"Yes" if new_end_next_day else "No"}</p>
             <p><strong>Reason:</strong> {reason}</p>
             <hr />
-            <p><strong>New working hours:</strong> {new_hours}h</p>
-            <p><strong>Estimated gross:</strong> ¥{new_gross:,}</p>
-            <p style="color: #666; font-size: 0.9em; margin-top: 20px;">
-              Actual amount depends on payroll rules & deductions.<br />
-              Submit before payroll cutoff (usually 15th).
-            </p>
+            <p>Status: Submitted — takes effect after manager approval.</p>
           </body>
         </html>
         """
