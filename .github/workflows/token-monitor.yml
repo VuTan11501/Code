@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
@@ -65,12 +65,6 @@ jobs:
             echo "❌ rotation failed"
             exit 1
           fi
-
-      - name: Alert on expiry
-        if: failure()
-        env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
-        run: python3 .github/scripts/line_notify.py "🚨 DokoKin token is UNHEALTHY! Run dokokin_auth_login to refresh."
 
       - name: Send email alert on expiry
         if: failure()

@@ -40,6 +40,7 @@ const SCRIPT_ORDER = [
   'cloud-sync.js',
   'app.js',
   'dashboard.js',
+  'jp-holidays.js',
   'schedule.js',
   'ot-salary.js',
   'ot-planner.js',
@@ -56,8 +57,35 @@ const SCRIPT_ORDER = [
 
 const OBFUSCATE = process.argv.includes('--obfuscate');
 
+// Generate docs/js/jp-holidays.js from the canonical
+// docs/data/jp-holidays.json (single source of truth, shared with the
+// Python scripts via .github/scripts/jp_holidays.py).
+function generateJpHolidays() {
+  const jsonPath = join(ROOT, 'docs', 'data', 'jp-holidays.json');
+  const outPath = join(SRC_DIR, 'jp-holidays.js');
+  const data = JSON.parse(readFileSync(jsonPath, 'utf8'));
+  const dates = Object.keys(data.holidays).sort();
+  const lines = dates.map(d => `  '${d}', // ${data.holidays[d]}`);
+  const content = [
+    '// ─────────────────────────────────────────────────────────────────────',
+    '//  GENERATED FILE — DO NOT EDIT.',
+    '//  Source: docs/data/jp-holidays.json',
+    '//  Regenerate: node scripts/build-js.mjs',
+    '// ─────────────────────────────────────────────────────────────────────',
+    '',
+    '// Japanese national holidays (see docs/data/jp-holidays.json).',
+    'const JP_HOLIDAYS = new Set([',
+    ...lines,
+    ']);',
+    '',
+  ].join('\n');
+  writeFileSync(outPath, content, 'utf8');
+  console.log(`[build-js] generated docs/js/jp-holidays.js (${dates.length} holidays)`);
+}
+
 async function main() {
   if (!existsSync(OUT_DIR)) mkdirSync(OUT_DIR, { recursive: true });
+  generateJpHolidays();
 
   // 1. Concatenate in order, each wrapped in its own "// ── file ──"
   //    banner comment so any runtime stack trace still hints at origin.

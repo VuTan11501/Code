@@ -7,11 +7,14 @@ name: Dispatcher Watchdog
 
 on:
   schedule:
-    # Multiple offset cron entries — if GitHub skips one pattern, others still fire.
-    # Each at distinct minutes so concurrency group never collides under normal load.
-    - cron: '*/20 * * * *'      # 00, 20, 40
-    - cron: '7,27,47 * * * *'   # 07, 27, 47
-    - cron: '13,33,53 * * * *'  # 13, 33, 53
+    # JST Mon-Fri windows only (morning 08:20-09:40, evening 17:20-20:10
+    # JST), every 10 min, + 2 sparse slots/day. Times below are UTC.
+    - cron: '20,30,40,50 23 * * 0-4'  # JST 08:20-08:50 Mon-Fri
+    - cron: '0,10,20,30,40 0 * * 1-5' # JST 09:00-09:40 Mon-Fri
+    - cron: '20,30,40,50 8 * * 1-5'   # JST 17:20-17:50 Mon-Fri
+    - cron: '*/10 9,10 * * 1-5'       # JST 18:00-19:50 Mon-Fri
+    - cron: '0,10 11 * * 1-5'         # JST 20:00-20:10 Mon-Fri
+    - cron: '27 3,15 * * *'           # sparse: JST 12:27 / 00:27 daily
   workflow_dispatch:
 
 permissions:
@@ -28,7 +31,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout (sparse — only helper scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
@@ -39,6 +42,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO: ${{ github.repository }}
+          SPARSE_HINT: ${{ github.event.client_payload.sparse || '' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
@@ -48,6 +52,50 @@ jobs:
           from email.mime.text import MIMEText
           from datetime import datetime, timezone, timedelta
           import urllib.request, urllib.error
+
+          # --- JST window guard (cut heartbeat/dispatcher load) ---
+          # Outside Mon-Fri windows (08:20-09:40 / 17:20-20:10 JST) and
+          # outside the sparse slot (~:17 every 6h JST), exit before any
+          # resurrect/alert work. Sparse slot is a 15-29min band so the
+          # worker's :17 dispatch and watchdog's :27 cron both land in it
+          # despite runner start delay.
+          JST = timezone(timedelta(hours=9))
+          WINDOWS_JST = [((8, 20), (9, 40)), ((17, 20), (20, 10))]
+
+          def _window_bounds(now_jst):
+              """(start, end) datetimes of window containing now_jst, else None."""
+              if now_jst.weekday() >= 5:
+                  return None
+              mins = now_jst.hour * 60 + now_jst.minute
+              for (sh, sm), (eh, em) in WINDOWS_JST:
+                  if sh * 60 + sm <= mins <= eh * 60 + em:
+                      return (now_jst.replace(hour=sh, minute=sm, second=0, microsecond=0),
+                              now_jst.replace(hour=eh, minute=em, second=0, microsecond=0))
+              return None
+
+          def _in_window(dt):
+              return _window_bounds(dt.astimezone(JST)) is not None
+
+          _now_jst = datetime.now(JST)
+          _bounds = _window_bounds(_now_jst)
+          _sparse = (_now_jst.hour % 6 == 0 and 15 <= _now_jst.minute <= 29) \
+              or os.environ.get('SPARSE_HINT') == 'true'
+          if _bounds is None and not _sparse:
+              print(f"🌙 Outside JST windows ({_now_jst:%a %H:%M} JST), not sparse slot — exiting")
+              sys.exit(0)
+          # Minutes elapsed in current window (0 outside) — used to suppress
+          # false "gap" alerts at window open, when silence legitimately
+          # spans the whole off-window night.
+          _mins_into_window = (_now_jst - _bounds[0]).total_seconds() / 60 if _bounds else 0
+
+          def _alert_warranted(age_min, silence_start_utc, alert_gap_min):
+              """Alert only for silence that is actually anomalous: it began
+              inside a window, or we have already been in this window
+              >30min (dispatcher should have been resurrected by then).
+              Never alert from a sparse-slot run."""
+              if age_min < alert_gap_min or _bounds is None:
+                  return False
+              return _in_window(silence_start_utc) or _mins_into_window > 30
 
           # Phase 4: lease-aware resurrect (debounced across multi-offset cron fan-in)
           sys.path.insert(0, os.path.join(os.environ.get('GITHUB_WORKSPACE', '.'), '.github/scripts'))
@@ -216,14 +264,15 @@ jobs:
           if debounced:
               # Another pinger already kicked recently; nothing more to do.
               sys.exit(0)
-          if dispatched and age_min >= ALERT_GAP_MIN:
+          if dispatched and _alert_warranted(age_min, latest_updated, ALERT_GAP_MIN):
               send_alert(
                   f"🚨 Dispatcher gap {age_min:.0f}min — resurrected by watchdog",
                   f"Scheduled Run Dispatcher was silent for {age_min:.1f} minutes.\n"
                   f"Latest run before resurrection: #{latest['id']} (status={latest_status})\n"
                   f"Updated at: {latest['updated_at']}\n\n"
-                  f"Watchdog cron `*/20` should normally catch a dead dispatcher within "
-                  f"~30min. Gaps > 30min indicate that GitHub Actions cron skipped multiple "
+                  f"Watchdog window cron (every 10min in JST windows) should normally "
+                  f"catch a dead dispatcher within ~30min. Longer in-window gaps indicate "
+                  f"that GitHub Actions cron skipped multiple "
                   f"watchdog windows too. Consider configuring an external heartbeat pinger "
                   f"(see .github/workflows/heartbeat.yml)."
               )

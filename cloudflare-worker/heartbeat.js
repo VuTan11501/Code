@@ -2,14 +2,17 @@
 //
 // What it does: runs on Cloudflare's cron (independent of GitHub Actions),
 // sends a `repository_dispatch` event with type=heartbeat to the GitHub repo
-// every 2 minutes. The repo's `heartbeat.yml` workflow then verifies the
+// every 2 minutes, gated in scheduled() to JST attendance windows
+// (Mon-Fri 08:20-09:40 / 17:20-20:10, dispatch every 5min) plus a sparse
+// :17-every-6h sweep. The repo's `heartbeat.yml` workflow then verifies the
 // scheduled-dispatcher is alive and resurrects it if not.
 //
 // Why: GitHub Actions native cron is best-effort and can be skipped during
 // load. Cloudflare Workers Cron Triggers are highly reliable. Combining
 // both layers means a multi-hour dispatcher gap is essentially impossible.
 //
-// Free tier: 100,000 requests/day. We use ~720/day (every 2min). Plenty.
+// Free tier: 100,000 requests/day. Cron fires ~720/day; gating keeps
+// actual GitHub dispatches to ~55/day on weekdays.
 //
 // ─── DEPLOYMENT ──────────────────────────────────────────────────────────
 //
@@ -22,14 +25,16 @@
 //
 // To verify after deploy:
 //   wrangler tail              # live log streaming
-//   - Should see "✅ heartbeat → 204" every 2 minutes.
+//   - Should see "✅ heartbeat → 204" every 5 minutes inside JST windows,
+//     "🌙 heartbeat skipped" outside them.
 //
 // To pause:
 //   wrangler deployments list
 //   wrangler delete            # or comment out [triggers] in wrangler.toml + redeploy
 //
 // ─── COST ────────────────────────────────────────────────────────────────
-// 720 invocations/day. Cloudflare free plan: 100,000/day. ~0.7% utilization.
+// 720 cron invocations/day (most exit at the gate). ~55 GitHub
+// dispatches/day. Cloudflare free plan: 100,000/day.
 
 // Map cron expression → repository_dispatch event_type.
 // Add new daily/periodic triggers here without changing dispatch logic.
@@ -119,8 +124,28 @@ export default {
       return;
     }
     const eventType = CRON_EVENT_MAP[event.cron] || 'heartbeat';
+    // Gate the 2-min heartbeat cron to JST windows + sparse sweep.
+    // Other crons (e.g. '0 22 * * *' anomaly check) are untouched.
+    let clientPayload = null;
+    if (event.cron === '*/2 * * * *') {
+      const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+      const day = jst.getUTCDay(); // 0=Sun .. 6=Sat, in JST
+      const mins = jst.getUTCHours() * 60 + jst.getUTCMinutes();
+      const inWindow = day >= 1 && day <= 5 &&
+        ((mins >= 8 * 60 + 20 && mins <= 9 * 60 + 40) ||
+         (mins >= 17 * 60 + 20 && mins <= 20 * 60 + 10));
+      const sparse = jst.getUTCMinutes() === 17 && jst.getUTCHours() % 6 === 0;
+      if (!inWindow && !sparse) {
+        console.log(`🌙 heartbeat skipped (outside JST windows, cron="${event.cron}")`);
+        return;
+      }
+      if (inWindow && !sparse && jst.getUTCMinutes() % 5 !== 0) {
+        return; // inside window: dispatch every 5 min, not every 2
+      }
+      if (sparse) clientPayload = { sparse: true };
+    }
     try {
-      const resp = await dispatchEvent(repo, token, eventType, null);
+      const resp = await dispatchEvent(repo, token, eventType, clientPayload);
       if (resp.status === 204) {
         console.log(`✅ ${eventType} → 204 (${repo}, cron="${event.cron}")`);
       } else {

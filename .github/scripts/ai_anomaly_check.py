@@ -4,7 +4,7 @@ Zero external dependencies (stdlib only).
 
 Runs deterministic pre-checks (5 anomaly classes), then invokes AI ONLY
 to write a friendly Vietnamese summary. Email always on findings (template
-fallback if AI fails). LINE only on critical severity.
+fallback if AI fails).
 
 Usage:
     python ai_anomaly_check.py [--dry-run] [--days N] [--always-email] [--fixture path.json]
@@ -25,7 +25,6 @@ from email.mime.multipart import MIMEMultipart
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import anomaly_rules
 import ai_client
-import line_notify
 from user_config import (
     EMPLOYEE_ID, GIST_ID, API_BASE, AZURE_APP_ID, AZURE_TENANT,
 )
@@ -311,13 +310,6 @@ def send_email(subject, body_html):
     except Exception as e:
         log(f"❌ Email failed: {e}")
         return False
-
-
-def send_line_critical(summary_text):
-    """Send LINE notification for critical anomalies."""
-    short = summary_text[:900] if len(summary_text) > 900 else summary_text
-    msg = f"\n🚨 Kintai Anomaly Alert\n{short}"
-    return line_notify.send(msg)
 
 
 def compose_email_html(anomalies, ai_summary, today_str):
@@ -628,13 +620,6 @@ def main():
 
     body_html = compose_email_html(anomalies, ai_summary, today_str)
     send_email(subject, body_html)
-
-    # ── LINE (critical only) ──
-    if has_critical:
-        log("Sending LINE notification (critical anomaly detected)")
-        critical_items = [a for a in anomalies if a["severity"] == "critical"]
-        line_summary = "\n".join(f"• {a['summary']}" for a in critical_items[:3])
-        send_line_critical(line_summary)
 
     log("Done")
     sys.exit(0)

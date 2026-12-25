@@ -47,10 +47,11 @@ jobs:
     timeout-minutes: 70
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
+            docs/data
 
       - name: Jitter — natural late checkout (skip for manual/Siri dispatch)
         # Sleeps 0–600 s so the actual DokoKin API call lands 0–10 min after
@@ -78,6 +79,8 @@ jobs:
           #   - scheduled: dispatched by scheduled-dispatch.yml from a Gist entry.
           #     Default-skip if CO exists (prevents stale-replay clobber).
           TRIGGER_SOURCE: ${{ github.event_name == 'repository_dispatch' && 'manual' || inputs.trigger_source || 'manual' }}
+          SMTP_SERVER: ${{ vars.SMTP_SERVER || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
@@ -85,10 +88,5 @@ jobs:
         # Stdlib-only script; runner already has Python preinstalled.
         run: python3 .github/scripts/gh_checkin.py
 
-      - name: LINE Notify on failure
-        if: failure()
-        env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
-        run: python3 .github/scripts/line_notify.py "❌ Auto Checkout FAILED - Run #${{ github.run_number }} ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
       # Phase 3: token rotation is queued by the worker into Gist
       # pending_token_rotation.json and applied centrally by token-monitor.yml.

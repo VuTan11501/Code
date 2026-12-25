@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
@@ -49,13 +49,3 @@ jobs:
           from: ${{ secrets.SMTP_USER }}
           html_body: file://report.html
 
-      - name: LINE notification
-        if: always()
-        env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
-        run: |
-          if [ "${{ job.status }}" = "success" ]; then
-            python3 .github/scripts/line_notify.py "📊 Monthly OT report generated and emailed."
-          else
-            python3 .github/scripts/line_notify.py "⚠️ Monthly OT report generation failed!"
-          fi

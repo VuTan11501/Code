@@ -2,9 +2,17 @@ name: Scheduled Run Dispatcher
 
 on:
   schedule:
-    # Backup cron — multiple offsets so single skip pattern doesn't kill all triggers
-    - cron: '*/15 * * * *'       # 00, 15, 30, 45
-    - cron: '5,20,35,50 * * * *' # 05, 20, 35, 50 (offset by 5)
+    # Backup crons — JST Mon-Fri windows only (morning 08:20-09:40,
+    # evening 17:20-20:10 JST) + sparse sweep. Times below are UTC.
+    # Morning window (JST 08:20-09:20 starts; loop covers to 09:40):
+    - cron: '20,35,50 23 * * 0-4'  # JST 08:20/08:35/08:50 Mon-Fri
+    - cron: '5,20 0 * * 1-5'       # JST 09:05/09:20 Mon-Fri
+    # Evening window (JST 17:20-19:35 starts; loop covers to 20:10):
+    - cron: '20,35,50 8 * * 1-5'   # JST 17:20/17:35/17:50 Mon-Fri
+    - cron: '5,35 9 * * 1-5'       # JST 18:05/18:35 Mon-Fri
+    - cron: '5,35 10 * * 1-5'      # JST 19:05/19:35 Mon-Fri
+    # Sparse sweep outside windows (single process_runs pass, no loop):
+    - cron: '17 3,15 * * *'        # JST 12:17 / 00:17 daily
   workflow_dispatch:
     inputs:
       loop_minutes:
@@ -27,13 +35,13 @@ jobs:
     timeout-minutes: 350
     steps:
       - name: Checkout (sparse — only helper scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
           sparse-checkout-cone-mode: false
 
-      - name: Self-looping dispatcher (checks every 30s)
+      - name: Self-looping dispatcher (checks every 60s, JST-window time-boxed)
         id: loop
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -66,8 +74,37 @@ jobs:
           REPO = os.environ['GITHUB_REPOSITORY']
           TOKEN = os.environ.get('GH_TOKEN', '')
           LOOP_MINUTES = int(os.environ.get('LOOP_MINUTES', '120'))
-          CHECK_INTERVAL_SEC = 30
+          CHECK_INTERVAL_SEC = 60
           JST = timezone(timedelta(hours=9))
+
+          # --- JST window time-boxing (cut ~1400 runs/day to ~100) ---
+          # Dispatcher only loops during Mon-Fri attendance windows.
+          # Outside them (sparse sweep / stray resurrect / manual dispatch)
+          # it does ONE process_runs() pass and exits without re-chaining.
+          # NOTE: heartbeat resurrect + self re-chain both arrive as
+          # workflow_dispatch, indistinguishable from a human manual run,
+          # so the time-box applies to every trigger uniformly.
+          WINDOWS_JST = [((8, 20), (9, 40)), ((17, 20), (20, 10))]  # Mon-Fri
+
+          def window_end_jst(now_jst):
+              """End datetime of the JST window containing now_jst, else None."""
+              if now_jst.weekday() >= 5:  # Sat/Sun
+                  return None
+              mins = now_jst.hour * 60 + now_jst.minute
+              for (sh, sm), (eh, em) in WINDOWS_JST:
+                  if sh * 60 + sm <= mins <= eh * 60 + em:
+                      return now_jst.replace(hour=eh, minute=em, second=0, microsecond=0)
+              return None
+
+          _now_jst = datetime.now(JST)
+          _wend = window_end_jst(_now_jst)
+          if _wend is not None:
+              _to_end_min = int((_wend - _now_jst).total_seconds() // 60) + 1
+              LOOP_MINUTES = min(LOOP_MINUTES, 120, _to_end_min + 10)
+              print(f"🪟 In JST window (ends {_wend:%H:%M}); effective loop {LOOP_MINUTES} min")
+          else:
+              LOOP_MINUTES = 0
+              print(f"🌙 Outside JST windows ({_now_jst:%a %H:%M} JST); single sweep, no loop/re-chain")
           RUN_ID = os.environ.get('GITHUB_RUN_ID', 'local')
           RUN_URL = f"https://github.com/{REPO}/actions/runs/{RUN_ID}"
           # Lease TTL = loop length + 15min buffer (covers chain transition + new run startup)
@@ -443,7 +480,7 @@ jobs:
                   print(f"  (cold-start sweep skipped: {e})")
               iteration = 0
               total_dispatched = 0
-              while time.time() < loop_end:
+              while iteration == 0 or time.time() < loop_end:  # LOOP_MINUTES=0 -> exactly one sweep
                   iteration += 1
                   # Heartbeat first — if False, another dispatcher stole the lease
                   # (e.g. we crashed past lease_until and someone else took over).
@@ -473,12 +510,13 @@ jobs:
               # Storm guard: signal step 2 to re-chain ONLY if we looped long enough.
               # Early exits (lease miss / rate-limit / crash) bypass this → no respawn.
               gho = os.environ.get('GITHUB_OUTPUT')
-              if gho and elapsed_min >= MIN_RECHAIN_MIN:
+              still_in_window = window_end_jst(datetime.now(JST)) is not None
+              if gho and elapsed_min >= MIN_RECHAIN_MIN and still_in_window:
                   with open(gho, 'a') as _f:
                       _f.write('rechain=1\n')
                   print(f"  ↻ re-chain armed (looped {elapsed_min:.1f} min ≥ {MIN_RECHAIN_MIN})")
               else:
-                  print(f"  ⛔ re-chain suppressed (looped {elapsed_min:.1f} min < {MIN_RECHAIN_MIN}) — cron/watchdog will recover")
+                  print(f"  ⛔ re-chain suppressed (looped {elapsed_min:.1f} min, in_window={still_in_window}) — window cron/watchdog will recover")
           finally:
               # Always release on exit so next run can acquire immediately.
               if lease_held:
@@ -492,7 +530,7 @@ jobs:
       - name: Re-trigger self (chain next run)
         # Only re-chain when the loop ran a meaningful duration (storm guard).
         # Early-exit runs leave outputs.rechain unset → no respawn. Recovery falls
-        # back to backup cron */15 + watchdog, which is safe (no rate-limit storm).
+        # back to window backup crons + watchdog, which is safe (no rate-limit storm).
         if: always() && steps.loop.outputs.rechain == '1'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}

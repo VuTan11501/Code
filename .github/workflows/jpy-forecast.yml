@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -88,13 +88,12 @@ jobs:
             done
           fi
 
-      - name: Notify on failure (Email + LINE)
+      - name: Notify on failure (email)
         if: failure()
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
         run: |
           python -c "
           import smtplib, os
@@ -109,4 +108,3 @@ jobs:
               s.send_message(msg)
           print('Failure notification sent')
           "
-          python .github/scripts/line_notify.py "🚨 JPY Forecast FAILED - Run #${{ github.run_number }} ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

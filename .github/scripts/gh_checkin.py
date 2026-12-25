@@ -100,27 +100,9 @@ def retry(fn, retries=3, backoff=5):
     raise last_err
 
 
-# ── Japanese public holidays (auto-generated for current + next year) ──
-# Source: 国民の祝日に関する法律
-JAPANESE_HOLIDAYS_2026 = {
-    date(2026, 1, 1), date(2026, 1, 12), date(2026, 2, 11), date(2026, 2, 23),
-    date(2026, 3, 20), date(2026, 4, 29), date(2026, 5, 3), date(2026, 5, 4),
-    date(2026, 5, 5), date(2026, 5, 6),  # 振替休日
-    date(2026, 7, 20), date(2026, 8, 11), date(2026, 9, 21), date(2026, 9, 22),
-    date(2026, 9, 23), date(2026, 10, 12), date(2026, 11, 3), date(2026, 11, 23),
-}
-JAPANESE_HOLIDAYS_2027 = {
-    date(2027, 1, 1), date(2027, 1, 11), date(2027, 2, 11), date(2027, 2, 23),
-    date(2027, 3, 21), date(2027, 4, 29), date(2027, 5, 3), date(2027, 5, 4),
-    date(2027, 5, 5), date(2027, 7, 19), date(2027, 8, 11), date(2027, 9, 20),
-    date(2027, 9, 23), date(2027, 10, 11), date(2027, 11, 3), date(2027, 11, 23),
-}
-JAPANESE_HOLIDAYS = JAPANESE_HOLIDAYS_2026 | JAPANESE_HOLIDAYS_2027
-
-
-def is_japanese_holiday(d):
-    """Check if a date is a Japanese public holiday."""
-    return d in JAPANESE_HOLIDAYS
+# ── Japanese public holidays ──
+# Single source of truth: docs/data/jp-holidays.json via jp_holidays.py
+from jp_holidays import is_japanese_holiday  # noqa: E402,F401
 
 
 def refresh_azure_token(refresh_token):
@@ -439,35 +421,56 @@ def build_checkin_html(status, action, location_name, location_key, note, now_js
 
 
 def send_email(subject, body, html=None):
-    """Send email notification via SMTP. Supports HTML."""
-    smtp_server = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
-    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+    """Send email notification via SMTP. Supports HTML.
+
+    Returns True on success, False otherwise. Never raises: a broken
+    notification channel must not fail the attendance job.
+    """
+    smtp_server = os.environ.get("SMTP_SERVER") or "smtp.gmail.com"
+    try:
+        smtp_port = int(os.environ.get("SMTP_PORT") or "587")
+    except ValueError:
+        smtp_port = 587
     smtp_user = os.environ.get("SMTP_USER")
     smtp_pass = os.environ.get("SMTP_PASS")
     notify_email = os.environ.get("NOTIFY_EMAIL")
 
     if not all([smtp_user, smtp_pass, notify_email]):
         log("Email not configured (SMTP_USER/SMTP_PASS/NOTIFY_EMAIL missing), skip notification")
-        return
+        return False
 
-    try:
-        if html:
-            msg = MIMEMultipart("alternative")
-            msg.attach(MIMEText(body, "plain", "utf-8"))
-            msg.attach(MIMEText(html, "html", "utf-8"))
-        else:
-            msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"] = smtp_user
-        msg["To"] = notify_email
+    if html:
+        msg = MIMEMultipart("alternative")
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.attach(MIMEText(html, "html", "utf-8"))
+    else:
+        msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = smtp_user
+    msg["To"] = notify_email
 
-        with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        log(f"📧 Email sent to {notify_email}")
-    except Exception as e:
-        log(f"⚠️ Email failed: {e}")
+    last_error = None
+    for attempt in range(3):  # initial try + 2 retries
+        try:
+            with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+            log(f"📧 Email sent to {notify_email}")
+            return True
+        except Exception as e:
+            last_error = e
+            log(f"⚠️ Email attempt {attempt + 1}/3 failed: {type(e).__name__}: {e}")
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1) ** 2)  # 2s, then 8s backoff
+
+    log(f"⚠️ Email failed after retries: {type(last_error).__name__}: {last_error}")
+    print(f"::warning title=Email notification failed::"
+          f"{type(last_error).__name__}: {last_error} "
+          "(check SMTP_USER/SMTP_PASS — Gmail needs an App Password)")
+    return False
 
 
 # ═══════════════════════════════════════════════════════════
@@ -789,6 +792,9 @@ def main():
 
         if not action_entry:
             log("No scheduled action for current time. Skipping.")
+            print(f"::notice title=Attendance skipped::No scheduled action at "
+                  f"{now_jst.strftime('%Y-%m-%d %H:%M')} JST "
+                  f"({now_jst.strftime('%A')}) — no check-in/out performed")
             set_output("skipped", "true")
             set_summary(f"⏭️ **Skipped** — no action at {now_jst.strftime('%Y-%m-%d %H:%M')} JST ({now_jst.strftime('%A')})")
             return  # No email for routine skips
@@ -815,6 +821,8 @@ def main():
             
             if not is_ot_entry and is_japanese_holiday(logical_date):
                 log(f"🎌 {logical_date} is a Japanese holiday. Skipping workday action.")
+                print(f"::notice title=Attendance skipped::{logical_date} is a "
+                      "Japanese holiday — no check-in/out performed")
                 set_output("skipped", "true")
                 set_summary(f"🎌 **Skipped** — {logical_date} is a Japanese holiday")
                 return

@@ -52,7 +52,6 @@ Go to **Settings → Secrets and variables → Actions → Secrets** tab:
 | `SMTP_USER` | Gmail address | For email notifications |
 | `SMTP_PASS` | Gmail App Password | [Generate here](https://myaccount.google.com/apppasswords) |
 | `NOTIFY_EMAIL` | Email to receive notifications | Can be same as SMTP_USER |
-| `LINE_NOTIFY_TOKEN` | LINE Notify token | Optional — for failure alerts |
 
 ## Step 5: Get Azure AD Token
 

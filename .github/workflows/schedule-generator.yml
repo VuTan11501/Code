@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Generate schedule  # stdlib-only, uses preinstalled python3
         run: |
@@ -68,8 +68,3 @@ jobs:
             echo "No changes to schedule.json"
           fi
 
-      - name: Notify on failure
-        if: failure()
-        env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
-        run: python3 .github/scripts/line_notify.py "⚠️ Schedule generation failed! Check GitHub Actions."

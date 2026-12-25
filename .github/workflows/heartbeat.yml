@@ -12,7 +12,8 @@ name: External Heartbeat
 #          Authorization: Bearer <GH_PAT with repo scope>
 #          Content-Type: application/json
 #        Body   : {"event_type":"heartbeat"}
-#        Schedule: every 5 minutes
+#        Schedule: every 5 minutes (window guard in-workflow exits fast off-window;
+#        better: restrict the external job to JST windows + sparse :17 slots)
 #   3. cron-job.org will POST to GitHub every 5min, triggering this workflow,
 #      which will resurrect the dispatcher if it has been silent too long.
 #
@@ -39,7 +40,7 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Checkout (sparse — only helper scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
@@ -50,6 +51,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO: ${{ github.repository }}
+          SPARSE_HINT: ${{ github.event.client_payload.sparse || '' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
@@ -59,6 +61,50 @@ jobs:
           from email.mime.text import MIMEText
           from datetime import datetime, timezone, timedelta
           import urllib.request, urllib.error
+
+          # --- JST window guard (cut heartbeat/dispatcher load) ---
+          # Outside Mon-Fri windows (08:20-09:40 / 17:20-20:10 JST) and
+          # outside the sparse slot (~:17 every 6h JST), exit before any
+          # resurrect/alert work. Sparse slot is a 15-29min band so the
+          # worker's :17 dispatch and watchdog's :27 cron both land in it
+          # despite runner start delay.
+          JST = timezone(timedelta(hours=9))
+          WINDOWS_JST = [((8, 20), (9, 40)), ((17, 20), (20, 10))]
+
+          def _window_bounds(now_jst):
+              """(start, end) datetimes of window containing now_jst, else None."""
+              if now_jst.weekday() >= 5:
+                  return None
+              mins = now_jst.hour * 60 + now_jst.minute
+              for (sh, sm), (eh, em) in WINDOWS_JST:
+                  if sh * 60 + sm <= mins <= eh * 60 + em:
+                      return (now_jst.replace(hour=sh, minute=sm, second=0, microsecond=0),
+                              now_jst.replace(hour=eh, minute=em, second=0, microsecond=0))
+              return None
+
+          def _in_window(dt):
+              return _window_bounds(dt.astimezone(JST)) is not None
+
+          _now_jst = datetime.now(JST)
+          _bounds = _window_bounds(_now_jst)
+          _sparse = (_now_jst.hour % 6 == 0 and 15 <= _now_jst.minute <= 29) \
+              or os.environ.get('SPARSE_HINT') == 'true'
+          if _bounds is None and not _sparse:
+              print(f"🌙 Outside JST windows ({_now_jst:%a %H:%M} JST), not sparse slot — exiting")
+              sys.exit(0)
+          # Minutes elapsed in current window (0 outside) — used to suppress
+          # false "gap" alerts at window open, when silence legitimately
+          # spans the whole off-window night.
+          _mins_into_window = (_now_jst - _bounds[0]).total_seconds() / 60 if _bounds else 0
+
+          def _alert_warranted(age_min, silence_start_utc, alert_gap_min):
+              """Alert only for silence that is actually anomalous: it began
+              inside a window, or we have already been in this window
+              >30min (dispatcher should have been resurrected by then).
+              Never alert from a sparse-slot run."""
+              if age_min < alert_gap_min or _bounds is None:
+                  return False
+              return _in_window(silence_start_utc) or _mins_into_window > 30
 
           # Phase 4: lease-aware resurrect (debounced, idempotent across multi-pinger fan-in)
           sys.path.insert(0, os.path.join(os.environ.get('GITHUB_WORKSPACE', '.'), '.github/scripts'))
@@ -229,7 +275,7 @@ jobs:
           if debounced:
               # Another pinger already kicked recently; no alert needed.
               sys.exit(0)
-          if dispatched and age_min >= ALERT_GAP_MIN:
+          if dispatched and _alert_warranted(age_min, updated, ALERT_GAP_MIN):
               send_alert(
                   f"🚨 Dispatcher gap {age_min:.0f}min — resurrected by heartbeat",
                   f"Scheduled Run Dispatcher was silent for {age_min:.1f} minutes.\n"

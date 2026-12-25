@@ -16,6 +16,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
+GRACE = timedelta(minutes=30)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from user_config import API_BASE, AZURE_APP_ID, AZURE_TENANT  # noqa: E402
@@ -135,9 +136,87 @@ def format_time(iso_str):
         return iso_str[:16] if len(iso_str) >= 16 else iso_str
 
 
+def expected_dt(day, hhmm):
+    """Combine a date and 'HH:MM' into an aware JST datetime."""
+    h, m = map(int, hhmm.split(":"))
+    return datetime(day.year, day.month, day.day, h, m, tzinfo=JST)
+
+
+def resolve_validate_date(now, env=None):
+    """Pick the date to validate.
+
+    VALIDATE_DATE (YYYY-MM-DD) overrides. Otherwise, a run before 04:00 JST
+    is treated as a delayed evening run and validates the previous day.
+    """
+    env = os.environ if env is None else env
+    override = (env.get("VALIDATE_DATE") or "").strip()
+    if override:
+        return date.fromisoformat(override)
+    if now.hour < 4:
+        return now.date() - timedelta(days=1)
+    return now.date()
+
+
+def set_output(key, value):
+    output_file = os.environ.get("GITHUB_OUTPUT")
+    if output_file:
+        with open(output_file, "a", encoding="utf-8") as f:
+            if "\n" in str(value):
+                delim = "ghadelimiter_validation"
+                f.write(f"{key}<<{delim}\n{value}\n{delim}\n")
+            else:
+                f.write(f"{key}={value}\n")
+
+
+def set_summary(markdown):
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write(markdown + "\n")
+
+
+def validate_issues(now, day, expected_ci, expected_co,
+                    actual_ci, actual_co, actual_ci_time, actual_co_time):
+    """Return (issues, notes). Missing records only flag once due + grace."""
+    issues = []
+    notes = []
+
+    if expected_ci:
+        due_ci = expected_dt(day, expected_ci) + GRACE
+        if not actual_ci and now >= due_ci:
+            issues.append(f"MISSING CHECKIN: expected at {expected_ci}, no record found")
+        elif not actual_ci:
+            notes.append(
+                f"Checkin not yet due (expected at {expected_ci}, "
+                f"grace until {due_ci:%H:%M})"
+            )
+        elif actual_ci_time:
+            exp_h, exp_m = map(int, expected_ci.split(":"))
+            act_h, act_m = map(int, actual_ci_time.split(":"))
+            diff = abs((act_h * 60 + act_m) - (exp_h * 60 + exp_m))
+            if diff > 30:
+                issues.append(f"CHECKIN TIME MISMATCH: expected {expected_ci}, actual {actual_ci_time} (diff {diff}min)")
+
+    if expected_co:
+        if now >= expected_dt(day, expected_co) + GRACE:
+            if not actual_co:
+                issues.append(f"MISSING CHECKOUT: expected at {expected_co}, no record found")
+            elif actual_co_time:
+                exp_co_h, exp_co_m = map(int, expected_co.split(":"))
+                act_h, act_m = map(int, actual_co_time.split(":"))
+                # Only fail if checkout is EARLIER than expected (with 30m grace)
+                diff = (exp_co_h * 60 + exp_co_m) - (act_h * 60 + act_m)
+                if diff > 30:
+                    issues.append(f"EARLY CHECKOUT: expected {expected_co}, actual {actual_co_time} (short by {diff}min)")
+        else:
+            notes.append(f"Checkout not yet due (expected at {expected_co})")
+
+    return issues, notes
+
+
 def main():
     now = datetime.now(JST)
-    today = now.date()
+    today = resolve_validate_date(now)
     today_str = today.isoformat()
 
     print(f"=== Daily Attendance Validation ===")
@@ -149,9 +228,26 @@ def main():
     schedule = load_schedule()
     expected = find_today_actions(schedule, today_str)
 
+    set_output("date", today_str)
+
     if not expected:
         print(f"No scheduled actions for today ({today_str}).")
         print("Result: SKIP (no schedule)")
+        set_output("issues", "")
+        if today.weekday() < 5:
+            # A weekday with no schedule entry may be a missing-entry bug
+            # (e.g. a wrongly-listed holiday); make it visible, don't fail.
+            print(f"::warning title=No schedule for weekday::{today_str} "
+                  f"({today.strftime('%A')}) has no scheduled actions — "
+                  "check schedule.json / holiday list")
+            set_summary(f"⚠️ **No schedule** — {today_str} "
+                        f"({today.strftime('%A')}) is a weekday with no "
+                        "scheduled actions; validation skipped.")
+        else:
+            print(f"::notice title=Attendance validation skipped::"
+                  f"{today_str} ({today.strftime('%A')}) has no scheduled actions")
+            set_summary(f"⏭️ **Skipped** — no scheduled actions on "
+                        f"{today_str} ({today.strftime('%A')}).")
         return
 
     expected_ci = None
@@ -178,6 +274,7 @@ def main():
         actual_ci, actual_co = get_dakoku_status(token, today_str)
     except Exception as e:
         print(f"ERROR: Failed to get DokoKin status: {e}")
+        set_output("issues", f"ERROR: Failed to get DokoKin status: {e}")
         sys.exit(1)
 
     actual_ci_time = format_time(actual_ci)
@@ -185,32 +282,15 @@ def main():
     print(f"Actual:   CI={actual_ci_time or '—'}, CO={actual_co_time or '—'}")
     print()
 
-    # Validate
-    issues = []
+    # Validate (due-time + grace guards inside validate_issues)
+    issues, notes = validate_issues(
+        now, today, expected_ci, expected_co,
+        actual_ci, actual_co, actual_ci_time, actual_co_time,
+    )
+    for note in notes:
+        print(f"Note: {note}")
 
-    if expected_ci and not actual_ci:
-        issues.append(f"MISSING CHECKIN: expected at {expected_ci}, no record found")
-    elif expected_ci and actual_ci_time:
-        exp_h, exp_m = map(int, expected_ci.split(":"))
-        act_h, act_m = map(int, actual_ci_time.split(":"))
-        diff = abs((act_h * 60 + act_m) - (exp_h * 60 + exp_m))
-        if diff > 30:
-            issues.append(f"CHECKIN TIME MISMATCH: expected {expected_ci}, actual {actual_ci_time} (diff {diff}min)")
-
-    # Only check checkout if it's after expected CO time
-    if expected_co:
-        exp_co_h, exp_co_m = map(int, expected_co.split(":"))
-        if now.hour > exp_co_h or (now.hour == exp_co_h and now.minute >= exp_co_m + 30):
-            if not actual_co:
-                issues.append(f"MISSING CHECKOUT: expected at {expected_co}, no record found")
-            elif actual_co_time:
-                act_h, act_m = map(int, actual_co_time.split(":"))
-                # Only fail if checkout is EARLIER than expected (with 30m grace)
-                diff = (exp_co_h * 60 + exp_co_m) - (act_h * 60 + act_m)
-                if diff > 30:
-                    issues.append(f"EARLY CHECKOUT: expected {expected_co}, actual {actual_co_time} (short by {diff}min)")
-        else:
-            print(f"Note: Checkout not yet due (expected at {expected_co})")
+    set_output("issues", "\n".join(issues))
 
     if issues:
         print("⚠️ DISCREPANCIES FOUND:")

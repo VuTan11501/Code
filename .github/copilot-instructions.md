@@ -72,7 +72,6 @@ Tự động hóa nghiệp vụ kintai (chấm công) FJP DokoKin + báo cáo OT
 | `generate_schedule.py` | Sinh `schedule.json` từ template |
 | `daily_validation.py` | Sanity check trạng thái hằng ngày |
 | `token_monitor.py` | Kiểm tra Azure refresh token sắp hết hạn |
-| `line_notify.py` | Helper push LINE notification |
 
 ### Workflows — `.github/workflows/`
 | File | Trigger | Mục đích |
@@ -186,7 +185,6 @@ Tham khảo SKILL.md trước khi đụng vào lĩnh vực tương ứng:
 ### Notification rules
 - **Checkin/checkout/Auto Request OT**: luôn gửi mail summary (trừ `skip` cho checkin/checkout)
 - **Auto Request OT status badges**: ✅ CREATED / ℹ️ UP-TO-DATE / ⏳ WAITING / 🚨 ERROR / 💤 NO-OP
-- **LINE Notify** chỉ kích hoạt `on: failure()` cho worker quan trọng (checkin)
 - Helper: `send_email()` dùng SMTP Gmail port 587, secrets `SMTP_USER` / `SMTP_PASS` / `NOTIFY_EMAIL`
 
 ### Frontend rules
@@ -212,7 +210,6 @@ Tham khảo SKILL.md trước khi đụng vào lĩnh vực tương ứng:
 | `GH_PAT` | Classic PAT, scope `repo` + `gist` + `workflow` — cập nhật secret khi token rotate, dispatch workflow từ frontend |
 | `SMTP_USER`, `SMTP_PASS` | Gmail SMTP gửi mail (`SMTP_PASS` = App Password) |
 | `NOTIFY_EMAIL` | Email người nhận thông báo |
-| `LINE_NOTIFY_TOKEN` | LINE Notify push (failure) |
 
 ---
 
@@ -490,7 +487,7 @@ auto-checkin.yml triggered (workflow_dispatch)
         ├─ POST api/dakoku với { lat, lng, type: checkin_type }
         ├─ Verify status sau khi action
         ├─ send_email(subject với emoji status, body=LOG_LINES + HTML)
-        └─ Nếu fail → exit 1 → step "LINE Notify on failure" fire
+        └─ Nếu fail → exit 1
         
   Post-job:
     ├─ Nếu token_rotated → gh secret set AZURE_REFRESH_TOKEN <new>
@@ -1509,7 +1506,7 @@ Quota reset mỗi 60s. Kiểm tra trước khi append message + stream.
 - --fixture path.json: use local test data
 
 ### Env requirements
-AZURE_REFRESH_TOKEN, GH_PAT, SMTP_USER, SMTP_PASS, NOTIFY_EMAIL, LINE_NOTIFY_TOKEN, AI_API_BASE
+AZURE_REFRESH_TOKEN, GH_PAT, SMTP_USER, SMTP_PASS, NOTIFY_EMAIL, AI_API_BASE
 
 ---
 

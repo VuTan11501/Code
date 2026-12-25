@@ -2,8 +2,14 @@ name: Daily Attendance Validation
 
 on:
   schedule:
-    - cron: '0 10 * * 1-5'  # 19:00 JST Mon-Fri (after work hours)
+    - cron: '47 0 * * 1-5'   # 09:47 JST Mon-Fri — check-in due (09:00 + 30m grace)
+    - cron: '37 10 * * 1-5'  # 19:37 JST Mon-Fri — full day (CI + CO)
   workflow_dispatch:
+    inputs:
+      date:
+        description: 'Date to validate (YYYY-MM-DD, blank = auto)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -17,21 +23,64 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts
 
       - name: Validate attendance
+        id: validate
         env:
           AZURE_REFRESH_TOKEN: ${{ secrets.AZURE_REFRESH_TOKEN }}
+          VALIDATE_DATE: ${{ inputs.date }}
         # Stdlib-only script; runner already has Python preinstalled.
         run: python3 .github/scripts/daily_validation.py
 
-      - name: Alert on failure
+      # Alert by email (only notification channel).
+      - name: Alert on failure (email)
         if: failure()
+        continue-on-error: true
         env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
+          SMTP_SERVER: ${{ vars.SMTP_SERVER || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          VALIDATE_DATE_OUT: ${{ steps.validate.outputs.date }}
+          VALIDATE_ISSUES: ${{ steps.validate.outputs.issues }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           echo "::warning::Attendance validation failed! Check DokoKin status."
-          python3 .github/scripts/line_notify.py "⚠️ Attendance validation FAILED! Check DokoKin status."
+          python3 - <<'PYEOF'
+          import os, smtplib, sys
+          from email.mime.text import MIMEText
+
+          user = os.environ.get("SMTP_USER")
+          password = os.environ.get("SMTP_PASS")
+          to_addr = os.environ.get("NOTIFY_EMAIL")
+          if not all([user, password, to_addr]):
+              print("::warning title=Email alert not configured::SMTP_USER/SMTP_PASS/NOTIFY_EMAIL missing, skipping email alert")
+              sys.exit(0)
+
+          date_str = os.environ.get("VALIDATE_DATE_OUT") or "(unknown date)"
+          issues = (os.environ.get("VALIDATE_ISSUES") or "").strip() or \
+              "Attendance validation failed (see run log for details)."
+          body = (
+              f"⚠️ Attendance validation FAILED for {date_str}\n\n"
+              f"{issues}\n\n"
+              f"Check DokoKin status.\nRun: {os.environ.get('RUN_URL', '')}\n"
+          )
+          msg = MIMEText(body, "plain", "utf-8")
+          msg["Subject"] = f"⚠️ Attendance validation FAILED ({date_str})"
+          msg["From"] = user
+          msg["To"] = to_addr
+          server_name = os.environ.get("SMTP_SERVER") or "smtp.gmail.com"
+          port = int(os.environ.get("SMTP_PORT") or "587")
+          with smtplib.SMTP(server_name, port, timeout=15) as server:
+              server.ehlo()
+              server.starttls()
+              server.ehlo()
+              server.login(user, password)
+              server.send_message(msg)
+          print(f"📧 Alert email sent to {to_addr}")
+          PYEOF
