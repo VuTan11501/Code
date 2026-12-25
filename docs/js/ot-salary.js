@@ -401,6 +401,116 @@ function payrollChangeWarnings(baselineMonth, payMonth) {
   return warnings;
 }
 
+
+// ─── Auto-projection of annual revisions from payslip history ───
+// Standard remuneration grade table (health/pension shared range):
+// [remuneration lower bound, standard remuneration]. Pension caps at
+// ¥650,000; health continues above but is irrelevant at current salary.
+const _STANDARD_GRADES = [
+  [0,88000],[93000,98000],[101000,104000],[107000,110000],[114000,118000],
+  [122000,126000],[130000,134000],[138000,142000],[146000,150000],
+  [155000,160000],[165000,170000],[175000,180000],[185000,190000],
+  [195000,200000],[210000,220000],[230000,240000],[250000,260000],
+  [270000,280000],[290000,300000],[310000,320000],[330000,340000],
+  [350000,360000],[370000,380000],[395000,410000],[425000,440000],
+  [455000,470000],[485000,500000],[515000,530000],[545000,560000],
+  [575000,590000],[605000,620000],[635000,650000],
+];
+function standardRemunerationFor(avgRemuneration) {
+  let std = _STANDARD_GRADES[0][1];
+  for (const [lo, v] of _STANDARD_GRADES) if (avgRemuneration >= lo) std = v;
+  return std;
+}
+
+// 定時決定： standard remuneration from Apr–Jun remuneration of `year`,
+// first visible in October pay of the same year. Backtest: Apr–Jun 2026
+// avg ¥386,346 → ¥380,000, exactly the Oct 2026 payslip. Apr–Jun 2025
+// avg ¥270,667 → ¥280,000, exactly the Oct 2025 payslip.
+function predictStandardRemuneration(payslips, year) {
+  const slips = [4, 5, 6].map(m =>
+    (payslips || []).find(p => p && !p.bonus && p.month === `${year}-${String(m).padStart(2, '0')}`));
+  if (slips.some(p => !p || !p.gross)) return null;
+  const avg = slips.reduce((a, p) => a + p.gross, 0) / 3;
+  const standard = standardRemunerationFor(avg);
+  return {
+    year, avgRemuneration: Math.round(avg), standard,
+    health: Math.floor(standard * DEDUCTIONS.HEALTH_RATE),
+    welfare: Math.floor(standard * DEDUCTIONS.WELFARE_RATE),
+    effectivePayMonth: `${year}-10`,
+  };
+}
+
+// Employment income deduction （給与所得控除） standard table.
+function _employmentIncomeDeduction(gross) {
+  if (gross <= 1625000) return 650000;
+  if (gross <= 1800000) return gross * 0.4 - 100000;
+  if (gross <= 3600000) return gross * 0.3 + 80000;
+  if (gross <= 6600000) return gross * 0.2 + 440000;
+  if (gross <= 8500000) return gross * 0.1 + 1100000;
+  return 1950000;
+}
+
+// Resident tax （特別徴収） for June `year` – May `year+1`, from prior-year
+// income in payslip history. Annual = 10% of (employment income − social
+// insurance − ¥430,000 basic deduction) + ¥5,000 per-capita, calibrated
+// −¥1,000 against the actual FY2026 amount (¥222,700 = Jun ¥19,200 +
+// 11 × ¥18,500; formula alone gives ¥223,700). June carries the remainder.
+function predictResidentTax(payslips, year) {
+  const prior = (payslips || []).filter(p => p && p.month && p.month.startsWith(`${year - 1}-`));
+  const monthly = prior.filter(p => !p.bonus && p.gross);
+  if (monthly.length < 12) return null;
+  let gross = 0, social = 0;
+  for (const p of prior) {
+    const g = p.gross ?? ((p.deductions?.taxable_income || 0) + (p.deductions?.insurance_total || 0));
+    gross += g;
+    social += p.deductions?.insurance_total || 0;
+  }
+  const employmentIncome = gross - _employmentIncomeDeduction(gross);
+  const taxable = Math.max(0, Math.floor((employmentIncome - social - 430000) / 1000) * 1000);
+  const annual = Math.round(taxable * 0.10) + 5000 - 1000;
+  const regular = Math.floor(annual / 12 / 100) * 100;
+  return {
+    year, priorYearGross: gross, annual,
+    june: annual - regular * 11, regular,
+    effectivePayMonth: `${year}-06`,
+  };
+}
+
+// Projected deduction overrides for a target pay month, derived purely
+// from payslip history — no manual updates needed at revision points.
+// Only applies a projection when the latest actual payslip before the
+// boundary still carries the old amount (once a real slip with the new
+// amount exists, baseline logic already uses it).
+function autoProjectDeductions(payslips, payMonth) {
+  const out = { notes: [] };
+  if (!Array.isArray(payslips) || !payMonth) return out;
+  const [y, m] = payMonth.split('-').map(Number);
+  const latestBefore = (boundary) => payslips
+    .filter(p => p && !p.bonus && p.month && p.month < boundary)
+    .sort((a, b) => (a.month < b.month ? -1 : 1)).pop();
+
+  if (m >= 10) {
+    const pred = predictStandardRemuneration(payslips, y);
+    const before = latestBefore(`${y}-10`);
+    if (pred && before && before.contract?.standard_insurance !== pred.standard) {
+      out.standardInsurance = pred.standard;
+      out.health = pred.health;
+      out.welfare = pred.welfare;
+      out.notes.push(`Insurance auto-projected: standard remuneration ¥${pred.standard.toLocaleString()} from Apr–Jun ${y} avg ¥${pred.avgRemuneration.toLocaleString()} （定時決定， Oct pay).`);
+    }
+  }
+  if (m >= 6) {
+    const pred = predictResidentTax(payslips, y);
+    const before = latestBefore(`${y}-06`);
+    const amount = m === 6 ? pred?.june : pred?.regular;
+    if (pred && before && before.deductions?.resident_tax !== amount) {
+      out.residentTax = amount;
+      out.notes.push(`Resident tax auto-projected: ¥${amount.toLocaleString()}/mo from ${y - 1} income ¥${pred.priorYearGross.toLocaleString()} (annual ¥${pred.annual.toLocaleString()}, Jun ¥${pred.june.toLocaleString()} then ¥${pred.regular.toLocaleString()}).`);
+    }
+  }
+  return out;
+}
+
 // ─── Full-month NET take-home: uses real payslip as fixed-cost baseline ───
 // Inputs:
 //   otGross         — total OT gross income for the month (from calcMonthlySummary)
@@ -426,11 +536,16 @@ function calcFullMonthEstimate(otGross, baselinePayslip, opts = {}) {
   const stdIns = baselinePayslip?.contract?.standard_insurance
     ?? baselinePayslip?.deductions?.insurance_total
     ?? DEDUCTIONS.STANDARD_INSURANCE_AMOUNT;
-  const health = baselinePayslip?.deductions?.health_insurance
+  let health = baselinePayslip?.deductions?.health_insurance
     ?? Math.floor(stdIns * DEDUCTIONS.HEALTH_RATE);
-  const welfare = baselinePayslip?.deductions?.welfare_insurance
+  let welfare = baselinePayslip?.deductions?.welfare_insurance
     ?? Math.floor(stdIns * DEDUCTIONS.WELFARE_RATE);
-  const residentTax = baselinePayslip?.deductions?.resident_tax ?? DEDUCTIONS.RESIDENT_TAX;
+  // Auto-project annual revisions from history when payslips are supplied,
+  // so June resident-tax / October insurance changes need no manual edit.
+  const projection = autoProjectDeductions(opts.payslips, opts.payMonth);
+  if (projection.health != null) { health = projection.health; welfare = projection.welfare; }
+  if (projection.residentTax != null) residentTax = projection.residentTax;
+  let residentTax = baselinePayslip?.deductions?.resident_tax ?? DEDUCTIONS.RESIDENT_TAX;
   const travelAllow = baselinePayslip?.contract?.travel_allowance ?? DEDUCTIONS.TRAVEL_ALLOWANCE;
   const companyRecv = baselinePayslip?.company_receivables?.total ?? 0;
 
@@ -449,11 +564,14 @@ function calcFullMonthEstimate(otGross, baselinePayslip, opts = {}) {
   const totalDeductions = insuranceTotal + incomeTax + residentTax;
   const netAfterTax = gross - totalDeductions;
   const takeHome = netAfterTax - companyRecv;
-  const warnings = payrollChangeWarnings(baselinePayslip?.month, opts.payMonth);
+  const warnings = payrollChangeWarnings(baselinePayslip?.month, opts.payMonth)
+    .filter(w => !(w.code === 'standard-remuneration-revision' && projection.health != null)
+              && !(w.code === 'resident-tax-revision' && projection.residentTax != null));
 
   return {
     estimated: true,
     warnings,
+    projectionNotes: projection.notes,
     basicSalaryIndex: idx,
     contractGross,
     otGross: Math.round(otGross),
@@ -536,7 +654,8 @@ window.OT_SALARY = {
   SALARY, FIXED_ALLOWANCE_HOURS, DEDUCTIONS, PAY_DAY_OF_MONTH,
   splitOtByDay, calcOtBreakdown, calcMonthlySummary,
   calcMonthlyEstimate, calcTakeHomeDelta,
-  calcFullMonthEstimate, payrollChangeWarnings, pickBaselinePayslip, findPayslipForMonth,
+  calcFullMonthEstimate, payrollChangeWarnings, autoProjectDeductions,
+  predictStandardRemuneration, predictResidentTax, standardRemunerationFor, pickBaselinePayslip, findPayslipForMonth,
   workMonthToPayMonth, payMonthToWorkMonth,
   findPayslipForWorkMonth, pickBaselineForWorkMonth, formatPayDate,
   formatYen, formatHours,

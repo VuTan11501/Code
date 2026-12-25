@@ -1529,9 +1529,9 @@ function renderOtStats() {
       takeHomeBadge = ' ✓';
       takeHomeTip = `Actual take-home for work month ${wmKey}\n(paid ${payDateStr} · payslip ${realSlip.month}):\n• Gross: ${window.OT_SALARY.formatYen(realSlip.gross || 0)}\n• Take-home: ${window.OT_SALARY.formatYen(realSlip.take_home)}\n(All deductions applied: insurance, taxes, rent, fees)`;
     } else if (baseline) {
-      const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(wmKey) });
+      const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(wmKey), payslips: _otState.payslips });
       takeHomeStr = window.OT_SALARY.formatYen(est.takeHome);
-      takeHomeTip = `Estimated take-home for work month ${wmKey}\n(will be paid ${payDateStr} · baseline: payslip ${baseline.month})\n• Total gross: ${window.OT_SALARY.formatYen(est.gross)}\n• − Insurance: ${window.OT_SALARY.formatYen(est.insuranceTotal)}\n• − Income tax: ${window.OT_SALARY.formatYen(est.incomeTax)}\n• − Resident tax: ${window.OT_SALARY.formatYen(est.residentTax)}\n• − Company receivables: ${window.OT_SALARY.formatYen(est.companyReceivables)}\n= ${window.OT_SALARY.formatYen(est.takeHome)}${(est.warnings || []).map(w => `\n⚠ ${w.message}`).join('')}`;
+      takeHomeTip = `Estimated take-home for work month ${wmKey}\n(will be paid ${payDateStr} · baseline: payslip ${baseline.month})\n• Total gross: ${window.OT_SALARY.formatYen(est.gross)}\n• − Insurance: ${window.OT_SALARY.formatYen(est.insuranceTotal)}\n• − Income tax: ${window.OT_SALARY.formatYen(est.incomeTax)}\n• − Resident tax: ${window.OT_SALARY.formatYen(est.residentTax)}\n• − Company receivables: ${window.OT_SALARY.formatYen(est.companyReceivables)}\n= ${window.OT_SALARY.formatYen(est.takeHome)}${(est.projectionNotes || []).map(n => `\n↻ ${n}`).join('')}${(est.warnings || []).map(w => `\n⚠ ${w.message}`).join('')}`;
     }
   }
 
@@ -1618,7 +1618,7 @@ function renderOtBudget() {
       </div>`;
   } else if (baseline) {
     let idx = 1.0;
-    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: idx, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey) });
+    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: idx, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey), payslips: _otState.payslips });
     netHtml = `
       <div class="ot-budget-takehome" data-payslip-month="${monthKey}" data-payslip-estimate="1">
         <span class="ot-takehome-label">${ICON('wallet', 12)} Net take-home <span class="ot-takehome-est">est.</span></span>
@@ -2305,7 +2305,7 @@ function openPayslipDetail(monthKey, isEstimate, payslips) {
     const monthPrefix = monthKey + '-';
     const entries = (_otState.requests || []).filter(o => o.date && o.date.startsWith(monthPrefix));
     const sal = window.OT_SALARY.calcMonthlySummary(entries);
-    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey) });
+    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey), payslips: payList });
     slip = {
       month: monthKey,
       bonus: false,

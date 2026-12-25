@@ -145,3 +145,37 @@ describe('payrollChangeWarnings', () => {
     expect(w.map(x => x.code)).toEqual(['insurance-rate-revision']);
   });
 });
+
+describe('auto-projection of annual revisions', () => {
+  const slip = (month, gross, extra = {}) => ({ month, bonus: false, gross, ...extra });
+  it('standard remuneration from Apr–Jun average （定時決定）', () => {
+    const slips = [slip('2026-04', 392673), slip('2026-05', 336566), slip('2026-06', 429798)];
+    const p = OT.predictStandardRemuneration(slips, 2026);
+    expect(p.standard).toBe(380000); // actual Oct 2026 payslip
+    expect(p.health).toBe(18050);
+    expect(p.welfare).toBe(34770);
+    expect(OT.predictStandardRemuneration(slips.slice(0, 2), 2026)).toBeNull();
+  });
+  it('resident tax from prior-year income, June carries remainder', () => {
+    // 2025: monthly gross ¥3,791,398 + bonuses ¥275,000 + ¥502,500,
+    // social insurance ¥597,890 → actual FY2026 ¥222,700 (Jun 19,200 / 18,500)
+    const slips = [];
+    const grosses = [337606,359329,295649,270000,270000,272000,270000,270000,295408,336428,401136,413842];
+    const ins = [38166,38296,37914,37625,37625,43196,43185,43185,43325,40770,41126,41196];
+    grosses.forEach((g, i) => slips.push(slip(`2025-${String(i + 1).padStart(2, '0')}`, g,
+      { deductions: { insurance_total: ins[i] } })));
+    slips.push({ month: '2025-07', bonus: true, gross: 275000, deductions: { insurance_total: 39739 } });
+    slips.push({ month: '2025-12', bonus: true, gross: 502500, deductions: { insurance_total: 72542 } });
+    const p = OT.predictResidentTax(slips, 2026);
+    expect(p.annual).toBe(222700);
+    expect(p.june).toBe(19200);
+    expect(p.regular).toBe(18500);
+  });
+  it('autoProjectDeductions only overrides stale amounts', () => {
+    const slips = [slip('2026-04', 392673), slip('2026-05', 336566), slip('2026-06', 429798),
+      slip('2026-09', 291791, { contract: { standard_insurance: 280000 }, deductions: { resident_tax: 18500 } })];
+    const proj = OT.autoProjectDeductions(slips, '2026-10');
+    expect(proj.standardInsurance).toBe(380000);
+    expect(proj.health).toBe(18050);
+  });
+});
