@@ -83,10 +83,26 @@ describe('calcMonthlySummary', () => {
     const s = OT.calcMonthlySummary(list);
     expect(s.totalHours).toBe(6);
     expect(s.sundayHours).toBe(0);
-    // 6h * 1563 * 1.25 = 11,722.5 → floor at line level (since both entries
-    // independently contribute integer-minute hours, floor(6) is fine)
+    // First 10h of OT base pay is covered by the ¥20,000 fixed allowance
+    // (payslip ot_hours = registered − 10), so 6h weekday OT pays ¥0 extra.
+    expect(s.coveredHours).toBe(6);
+    expect(s.payableBaseHours).toBe(0);
+    expect(s.gross).toBe(0);
+  });
+
+  it('pays base only beyond 10 covered hours, premiums on all hours', () => {
+    // Nov 2026 work month: 37.25h registered (23h Sunday, 6h night) →
+    // Dec payslip OT lines ¥53,077 + ¥3,582 + ¥2,371 (hours rounded in slip)
+    const list = [
+      { date: '2026-11-01', start: '09:00', end: '08:00', hours: 23 }, // Sunday start
+      { date: '2026-11-05', start: '18:00', end: '08:15', hours: 14.25 },
+    ];
+    const s = OT.calcMonthlySummary(list);
+    expect(s.totalHours).toBe(37.25);
+    expect(s.payableBaseHours).toBe(27.25);
     const w = OT.SALARY.HOURLY_WAGE;
-    expect(s.gross).toBe(Math.floor(6 * w * 1.25));
+    expect(s.baseOTLine).toBe(Math.floor(27.25 * w * 1.25));
+    expect(s.sundayLine).toBe(Math.floor(23 * w * 0.10));
   });
 
   it('handles empty list', () => {
@@ -102,8 +118,30 @@ describe('calcTakeHomeDelta', () => {
   });
 
   it('take-home is positive and less than gross (taxes apply)', () => {
-    const r = OT.calcTakeHomeDelta(10000, {}, 0);
+    // currentMonthOtGross beyond the 10h fixed-allowance coverage
+    const r = OT.calcTakeHomeDelta(10000, {}, 60000);
     expect(r.takeHomeDelta).toBeGreaterThan(0);
     expect(r.takeHomeDelta).toBeLessThan(10000);
+  });
+
+  it('OT within fixed-allowance coverage adds no take-home', () => {
+    const r = OT.calcTakeHomeDelta(10000, {}, 0);
+    expect(r.takeHomeDelta).toBe(0);
+  });
+});
+
+describe('payrollChangeWarnings', () => {
+  it('flags June resident-tax and October standard-remuneration revisions', () => {
+    const w = OT.payrollChangeWarnings('2026-05', '2026-10');
+    expect(w.map(x => x.code)).toContain('resident-tax-revision');
+    expect(w.map(x => x.code)).toContain('standard-remuneration-revision');
+  });
+  it('no warning when baseline is after the boundaries', () => {
+    expect(OT.payrollChangeWarnings('2026-11', '2026-12')).toEqual([]);
+    expect(OT.payrollChangeWarnings('2026-12', '2027-01')).toEqual([]);
+  });
+  it('flags April insurance-rate revision', () => {
+    const w = OT.payrollChangeWarnings('2027-01', '2027-04');
+    expect(w.map(x => x.code)).toEqual(['insurance-rate-revision']);
   });
 });

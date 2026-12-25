@@ -1514,7 +1514,7 @@ function renderOtStats() {
     : null;
   const incomeStr = sal ? window.OT_SALARY.formatYen(sal.gross) : '—';
   const incomeTip = sal
-    ? `Monthly OT income (gross):\n• Base OT 125%: ${window.OT_SALARY.formatYen(sal.baseOTLine)}\n• Sunday +10%: ${window.OT_SALARY.formatYen(sal.sundayLine)}\n• Night +25%: ${window.OT_SALARY.formatYen(sal.nightLine)}\nPaid IN ADDITION to fixed allowance ¥20,000/mo.`
+    ? `Monthly OT income (gross):\n• Base OT 125%: ${window.OT_SALARY.formatYen(sal.baseOTLine)}\n• Sunday +10%: ${window.OT_SALARY.formatYen(sal.sundayLine)}\n• Night +25%: ${window.OT_SALARY.formatYen(sal.nightLine)}\nFirst 10h of OT base pay is covered by the ¥20,000 fixed allowance; Sunday/night premiums paid on all hours.`
     : 'Salary engine unavailable';
 
   // Take-home chip — real payslip if available, else estimate from baseline
@@ -1529,9 +1529,9 @@ function renderOtStats() {
       takeHomeBadge = ' ✓';
       takeHomeTip = `Actual take-home for work month ${wmKey}\n(paid ${payDateStr} · payslip ${realSlip.month}):\n• Gross: ${window.OT_SALARY.formatYen(realSlip.gross || 0)}\n• Take-home: ${window.OT_SALARY.formatYen(realSlip.take_home)}\n(All deductions applied: insurance, taxes, rent, fees)`;
     } else if (baseline) {
-      const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0 });
+      const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(wmKey) });
       takeHomeStr = window.OT_SALARY.formatYen(est.takeHome);
-      takeHomeTip = `Estimated take-home for work month ${wmKey}\n(will be paid ${payDateStr} · baseline: payslip ${baseline.month})\n• Total gross: ${window.OT_SALARY.formatYen(est.gross)}\n• − Insurance: ${window.OT_SALARY.formatYen(est.insuranceTotal)}\n• − Income tax: ${window.OT_SALARY.formatYen(est.incomeTax)}\n• − Resident tax: ${window.OT_SALARY.formatYen(est.residentTax)}\n• − Company receivables: ${window.OT_SALARY.formatYen(est.companyReceivables)}\n= ${window.OT_SALARY.formatYen(est.takeHome)}`;
+      takeHomeTip = `Estimated take-home for work month ${wmKey}\n(will be paid ${payDateStr} · baseline: payslip ${baseline.month})\n• Total gross: ${window.OT_SALARY.formatYen(est.gross)}\n• − Insurance: ${window.OT_SALARY.formatYen(est.insuranceTotal)}\n• − Income tax: ${window.OT_SALARY.formatYen(est.incomeTax)}\n• − Resident tax: ${window.OT_SALARY.formatYen(est.residentTax)}\n• − Company receivables: ${window.OT_SALARY.formatYen(est.companyReceivables)}\n= ${window.OT_SALARY.formatYen(est.takeHome)}${(est.warnings || []).map(w => `\n⚠ ${w.message}`).join('')}`;
     }
   }
 
@@ -1618,7 +1618,7 @@ function renderOtBudget() {
       </div>`;
   } else if (baseline) {
     let idx = 1.0;
-    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: idx });
+    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: idx, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey) });
     netHtml = `
       <div class="ot-budget-takehome" data-payslip-month="${monthKey}" data-payslip-estimate="1">
         <span class="ot-takehome-label">${ICON('wallet', 12)} Net take-home <span class="ot-takehome-est">est.</span></span>
@@ -1639,7 +1639,7 @@ function renderOtBudget() {
     <div class="ot-budget-card">
       <div class="ot-budget-header">
         <div class="ot-budget-title">${ICON('hourglass', 14)} Budget · ${monthName}</div>
-        <div class="ot-budget-gross" data-tooltip="Gross OT income (base 125% + Sunday +10% + night +25%) — paid IN ADDITION to fixed allowance ¥20,000/mo">${F(sal.gross)}</div>
+        <div class="ot-budget-gross" data-tooltip="Payable OT income: base 125% beyond the first 10h (covered by ¥20,000 fixed allowance) + Sunday +10% + night +25% on all hours">${F(sal.gross)}</div>
       </div>
       <div class="ot-budget-row">
         <div class="ot-budget-row-label">
@@ -2305,7 +2305,7 @@ function openPayslipDetail(monthKey, isEstimate, payslips) {
     const monthPrefix = monthKey + '-';
     const entries = (_otState.requests || []).filter(o => o.date && o.date.startsWith(monthPrefix));
     const sal = window.OT_SALARY.calcMonthlySummary(entries);
-    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0 });
+    const est = window.OT_SALARY.calcFullMonthEstimate(sal.gross, baseline, { basicSalaryIndex: 1.0, payMonth: window.OT_SALARY.workMonthToPayMonth(monthKey) });
     slip = {
       month: monthKey,
       bonus: false,

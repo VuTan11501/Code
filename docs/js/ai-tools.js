@@ -172,7 +172,7 @@
         weekday: Math.round(sal.weekdayHours * 100) / 100,
         night: Math.round(sal.nightHours * 100) / 100,
       },
-      note: 'Gross OT income only. Fixed allowance ¥20,000/mo paid separately.',
+      note: 'Payable OT income: base 125% only beyond first 10h (covered by ¥20,000 fixed allowance in contract gross); Sunday/night premiums on all hours.',
     };
   }
 

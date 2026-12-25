@@ -6,7 +6,12 @@
 //    - +10% extra on Sunday hours
 //    - +25% extra on night hours (22:00-05:00)
 //    - Saturday = weekday (no holiday premium in actual payslip)
-//    - Fixed OT allowance ¥20,000/mo paid REGARDLESS of OT done
+//    - Fixed OT allowance ¥20,000/mo paid REGARDLESS of OT done, and it
+//      COVERS the first 10h of OT base pay: payslip ot_hours = registered
+//      OT hours − 10 (verified Aug–Nov 2026 work months), while Sunday /
+//      night premiums are still paid on ALL hours. Monthly OT gross must
+//      therefore only count base 125% on hours beyond 10, otherwise the
+//      fixed allowance (already inside contract gross) is double-counted.
 // ═══════════════════════════════════════════════════
 
 const SALARY = Object.freeze({
@@ -18,11 +23,13 @@ const SALARY = Object.freeze({
   MAX_HOURS_PER_MONTH: 75,
   NIGHT_REMARK_THRESHOLD: 60,   // hours over → "over 60H OT" remark (no rate change per payslip)
   FIXED_ALLOWANCE_YEN: 20000,
+  FIXED_ALLOWANCE_COVERED_HOURS: 10,
 });
 
-// Hours covered by fixed allowance at the base rate.
-// = 20000 / (1563 * 1.25) ≈ 10.24h
-const FIXED_ALLOWANCE_HOURS = SALARY.FIXED_ALLOWANCE_YEN / (SALARY.HOURLY_WAGE * SALARY.OT_BASE_RATE);
+// Hours of OT base pay covered by the fixed allowance (payslip evidence:
+// ot_hours = registered − 10h exactly, Aug–Nov 2026). Note this is 10h,
+// not 20000/(1563*1.25) ≈ 10.24h.
+const FIXED_ALLOWANCE_HOURS = SALARY.FIXED_ALLOWANCE_COVERED_HOURS;
 
 // ─── Date helpers (avoid ISO parsing pitfalls) ───
 function _parseYmd(dateStr) {
@@ -159,13 +166,21 @@ function calcMonthlySummary(otList) {
     if (startIsSunday) sundayMin += entryTotal;   // entire entry attributed to Sunday line
   }
   const w = SALARY.HOURLY_WAGE;
+  // First FIXED_ALLOWANCE_COVERED_HOURS of OT base pay are covered by the
+  // ¥20,000 fixed allowance (already in contract gross) — payslip only
+  // pays base 125% beyond that. Sunday/night premiums apply to all hours.
+  const totalHours = totalMin / 60;
+  const coveredHours = Math.min(totalHours, SALARY.FIXED_ALLOWANCE_COVERED_HOURS);
+  const payableBaseHours = Math.max(0, totalHours - SALARY.FIXED_ALLOWANCE_COVERED_HOURS);
   // Floor per-line (matches payslip math; standard rounding overcounts vs payslip).
-  const baseOTLine = Math.floor((totalMin / 60) * w * SALARY.OT_BASE_RATE);
+  const baseOTLine = Math.floor(payableBaseHours * w * SALARY.OT_BASE_RATE);
   const sundayLine = Math.floor((sundayMin / 60) * w * SALARY.SUNDAY_PREMIUM);
   const nightLine = Math.floor((nightMin / 60) * w * SALARY.NIGHT_PREMIUM);
   const gross = baseOTLine + sundayLine + nightLine;
   return {
-    totalHours: totalMin / 60,
+    totalHours,
+    coveredHours,
+    payableBaseHours,
     sundayHours: sundayMin / 60,
     nightHours: nightMin / 60,
     weekdayHours: (totalMin - sundayMin) / 60,
@@ -206,9 +221,9 @@ const DEDUCTIONS = Object.freeze({
   WELFARE_RATE: 0.0915,          // 9.15% × standardInsuranceAmount
   UNEMPLOYMENT_RATE: 0.005,      // 0.5% × grossIncome (scales with OT)
   // Defaults — override via profile
-  STANDARD_INSURANCE_AMOUNT: 280000,   // line 1.8 (fixed by 標準報酬月額 revision)
+  STANDARD_INSURANCE_AMOUNT: 380000,   // revised Oct 2026 payslip (定時決定: Apr–Jun avg → Sep premium)
   CONTRACT_GROSS: 270000,              // line 1.x sum (basic + life design + fixed allowance)
-  RESIDENT_TAX: 19200,                 // line 4.7 — revised Jun 2026 (FY2026 basis; was ¥4,300)
+  RESIDENT_TAX: 18500,                 // Jul–May regular amount; Jun 2026 was ¥19,200 (remainder month)
   TRAVEL_ALLOWANCE: 0,                 // line 3.7
 });
 
@@ -242,6 +257,7 @@ const _INCOME_TAX_TABLE = [
   [200000,   4500],
   [226815,   5680],    // 2025-H2 anchor
   [252083,   6640],    // 2025-H2 anchor
+  [274565,   6960],    // ★ 2026 anchor — Dec 2026 payslip (Nov work)
   [295658,   8140],    // 2025-H2 anchor
   [351790,   11730],   // ★ 2026 anchor — Apr 2026 payslip
   [388729,   14670],   // ★ 2026 anchor — Jun 2026 payslip (A=taxable from May work)
@@ -320,20 +336,69 @@ function calcMonthlyEstimate(grossIncome, profile = {}) {
 function calcTakeHomeDelta(otGrossDelta, profile = {}, currentMonthOtGross = 0) {
   const p = profile;
   const contractGross = (p && p.contractGross) ?? DEDUCTIONS.CONTRACT_GROSS;
-  const baseTotalGross = contractGross + currentMonthOtGross;
-  const withExtraGross = baseTotalGross + otGrossDelta;
+  // The first 10h of OT base pay (~¥19,538) is covered by the fixed
+  // allowance already inside contractGross; only OT gross beyond that
+  // coverage is actually paid on top. Approximate coverage in yen —
+  // Sunday/night premiums inside otGrossDelta are paid regardless, so
+  // this slightly understates delta for premium-heavy entries under 10h.
+  const coveredYen = SALARY.FIXED_ALLOWANCE_COVERED_HOURS * SALARY.HOURLY_WAGE * SALARY.OT_BASE_RATE;
+  const payable = (g) => Math.max(0, g - coveredYen);
+  const payableDelta = payable(currentMonthOtGross + otGrossDelta) - payable(currentMonthOtGross);
+  const baseTotalGross = contractGross + payable(currentMonthOtGross);
+  const withExtraGross = baseTotalGross + payableDelta;
   const base = calcMonthlyEstimate(baseTotalGross, p);
   const withExtra = calcMonthlyEstimate(withExtraGross, p);
   return {
-    grossDelta: otGrossDelta,
+    grossDelta: payableDelta,
     takeHomeDelta: withExtra.takeHome - base.takeHome,
     insuranceDelta: withExtra.insuranceTotal - base.insuranceTotal,
     taxDelta: withExtra.incomeTax - base.incomeTax,
-    effectiveKeepRate: otGrossDelta > 0
-      ? (withExtra.takeHome - base.takeHome) / otGrossDelta
+    effectiveKeepRate: payableDelta > 0
+      ? (withExtra.takeHome - base.takeHome) / payableDelta
       : 0,
     base, withExtra,
   };
+}
+
+
+// ─── Annual payroll change calendar (Japan) ───
+// Amounts deducted from salary change at fixed points each year. Estimates
+// whose baseline payslip predates a change boundary are stale for that
+// component — surface a warning instead of silently reusing old amounts.
+//   • Resident tax （住民税特別徴収）: new annual amount from JUNE pay
+//     (based on prior-year income; notice arrives May). June itself is
+//     usually higher — the annual remainder is loaded into June, Jul–May
+//     are equal. Verified: Jun 2026 ¥19,200 → Jul 2026–May 2027 ¥18,500.
+//   • Standard remuneration （標準報酬月額， 定時決定）: decided from Apr–Jun
+//     remuneration, applies to Sep premiums → first visible in OCTOBER pay
+//     (premiums deducted one month in arrears). Verified: Oct 2026 payslip
+//     std ¥280,000 → ¥380,000. 随時改定 can also revise mid-year after a
+//     fixed-wage change shifts the grade by ≥2 for 3 consecutive months.
+//   • Health insurance rate （協会けんぽ）: revised from MARCH premiums →
+//     APRIL pay. Employment insurance rate: revised each APRIL.
+//     Pension rate fixed at 18.3% since Sep 2017.
+// Returns [{code, message}] for boundaries in (baselineMonth, payMonth].
+function payrollChangeWarnings(baselineMonth, payMonth) {
+  const warnings = [];
+  if (!baselineMonth || !payMonth || payMonth <= baselineMonth) return warnings;
+  const [by] = baselineMonth.split('-').map(Number);
+  const [py] = payMonth.split('-').map(Number);
+  for (let y = by; y <= py; y++) {
+    const jun = `${y}-06`, oct = `${y}-10`, apr = `${y}-04`;
+    if (baselineMonth < jun && jun <= payMonth) {
+      warnings.push({ code: 'resident-tax-revision',
+        message: `Resident tax revises from June ${y} pay (prior-year income; June carries the annual remainder, Jul–May equal) — baseline amount may be stale.` });
+    }
+    if (baselineMonth < oct && oct <= payMonth) {
+      warnings.push({ code: 'standard-remuneration-revision',
+        message: `Standard remuneration （定時決定 from Apr–Jun pay) revises from September ${y} premiums, first seen in October pay — insurance amounts may change.` });
+    }
+    if (baselineMonth < apr && apr <= payMonth) {
+      warnings.push({ code: 'insurance-rate-revision',
+        message: `Health/employment insurance rates revise around April ${y} pay — insurance amounts may change slightly.` });
+    }
+  }
+  return warnings;
 }
 
 // ─── Full-month NET take-home: uses real payslip as fixed-cost baseline ───
@@ -384,9 +449,11 @@ function calcFullMonthEstimate(otGross, baselinePayslip, opts = {}) {
   const totalDeductions = insuranceTotal + incomeTax + residentTax;
   const netAfterTax = gross - totalDeductions;
   const takeHome = netAfterTax - companyRecv;
+  const warnings = payrollChangeWarnings(baselinePayslip?.month, opts.payMonth);
 
   return {
     estimated: true,
+    warnings,
     basicSalaryIndex: idx,
     contractGross,
     otGross: Math.round(otGross),
@@ -469,7 +536,7 @@ window.OT_SALARY = {
   SALARY, FIXED_ALLOWANCE_HOURS, DEDUCTIONS, PAY_DAY_OF_MONTH,
   splitOtByDay, calcOtBreakdown, calcMonthlySummary,
   calcMonthlyEstimate, calcTakeHomeDelta,
-  calcFullMonthEstimate, pickBaselinePayslip, findPayslipForMonth,
+  calcFullMonthEstimate, payrollChangeWarnings, pickBaselinePayslip, findPayslipForMonth,
   workMonthToPayMonth, payMonthToWorkMonth,
   findPayslipForWorkMonth, pickBaselineForWorkMonth, formatPayDate,
   formatYen, formatHours,
