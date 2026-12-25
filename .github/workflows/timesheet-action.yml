@@ -162,9 +162,9 @@ jobs:
         run: |
           STATUS=${{ steps.update.outputs.status }}
           if [ "$STATUS" = "success" ]; then
-            echo "✅ Working time change submitted"
-            echo "New hours: ${{ steps.update.outputs.new_hours }}"
-            echo "New gross: ¥${{ steps.update.outputs.new_gross }}"
+            echo "✅ Working time change submitted (pending manager approval)"
+          elif [ "$STATUS" = "dry-run" ]; then
+            echo "🧪 Dry run OK — payload validated, nothing submitted"
           else
             echo "❌ Failed: ${{ steps.update.outputs.error }}"
             exit 1
