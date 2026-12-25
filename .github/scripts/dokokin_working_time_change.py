@@ -321,17 +321,28 @@ def main():
         log.info("✅ Working time change submitted (Status=Submitted, awaiting approval)")
         log.info(f"   Response: {json.dumps(result, ensure_ascii=False, indent=2)}")
 
-        # Verify: re-fetch the day and confirm the edit times landed.
+        # Verify via the month list: GET dakoku/me/{date} never populates
+        # displayEdit*/status (GetMyDakokuAsync mapping), but
+        # GET dakoku/me/{year}/{month} (GetDakokuDetails) does.
         log.info("\n[5/5] Verifying submitted edit times...")
-        after = get_dakoku_record(dokokin_token, date)
-        log.info(f"Record after submit: {json.dumps(after, ensure_ascii=False, indent=2)}")
-        got_start = after.get("displayEditStartWorkingTime") or ""
-        got_end = after.get("displayEditEndWorkingTime") or ""
+        status_code, month_data = http_get(
+            API_BASE + f"dakoku/me/{date[:4]}/{int(date[5:7])}",
+            headers={"Authorization": f"Bearer {dokokin_token}", "Module": "KINTAI"},
+        )
+        if status_code != 200:
+            raise RuntimeError(f"Verify fetch failed ({status_code}): {month_data}")
+        day = next((d for d in (month_data.get("dakoku") or [])
+                    if str(d.get("workingDate") or "").startswith(date)), None)
+        log.info(f"Day record after submit: {json.dumps(day, ensure_ascii=False, indent=2)}")
+        got_start = (day or {}).get("displayEditStartWorkingTime") or ""
+        got_end = (day or {}).get("displayEditEndWorkingTime") or ""
         if got_start != eff_new_start or got_end != new_end_time:
             raise RuntimeError(
                 f"Submit returned Ok but edit times not reflected "
                 f"(want {eff_new_start}->{new_end_time}, got {got_start!r}->{got_end!r}); "
                 "server may have silently no-oped")
+        # DakokuStatus: 1=Submitted, 2=Approved, 3=Rejected
+        log.info(f"Dakoku status: {(day or {}).get('status')} (1=Submitted/pending approval)")
 
         log.info("\n" + "=" * 60)
         log.info("✅ SUCCESS — submitted, pending manager approval")
