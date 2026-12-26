@@ -219,7 +219,7 @@ def main():
         return int(m.group(1)) * 60 + int(m.group(2))
 
     # Fail fast on malformed times (before burning a token refresh).
-    if _parse_hhmm(new_end_time) is None:
+    if new_end_time and _parse_hhmm(new_end_time) is None:
         log.info(f"❌ INPUT_NEW_END_TIME invalid: {new_end_time!r} (want HH:mm)")
         return 1
     if new_start_time and _parse_hhmm(new_start_time) is None:
