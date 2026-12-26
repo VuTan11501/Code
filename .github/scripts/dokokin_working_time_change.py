@@ -203,9 +203,13 @@ def main():
         log.info("❌ INPUT_DATE is required")
         return 1
 
-    if not new_end_time:
-        log.info("❌ INPUT_NEW_END_TIME is required")
+    if not new_end_time and not new_start_time:
+        log.info("❌ INPUT_NEW_END_TIME or INPUT_NEW_START_TIME is required")
         return 1
+    # Start-only edit (overnight shift): leave displayEditEndWorkingTime
+    # empty so the server keeps the original next-day checkout punch.
+    # Source: SubmitDakokuSingleDay only sets EditEnd when non-empty, and
+    # approval falls back to EndWorkingTime when FixEnd is null.
 
     def _parse_hhmm(s):
         """'HH:mm' → minutes; None when malformed or out of clock range."""
@@ -267,8 +271,8 @@ def main():
         # same-day time lands before the shift even started).
         eff_start_src = new_start_time or server_original_start
         eff_start = _parse_hhmm(eff_start_src)
-        eff_end = _parse_hhmm(new_end_time) + (1440 if new_end_next_day else 0)
-        if eff_start is not None:
+        eff_end = (_parse_hhmm(new_end_time) + (1440 if new_end_next_day else 0)) if new_end_time else None
+        if eff_start is not None and eff_end is not None:
             if eff_end <= eff_start:
                 raise ValueError(
                     f"New checkout ({new_end_time}{' +1d' if new_end_next_day else ''}) "
@@ -336,7 +340,7 @@ def main():
         log.info(f"Day record after submit: {json.dumps(day, ensure_ascii=False, indent=2)}")
         got_start = (day or {}).get("displayEditStartWorkingTime") or ""
         got_end = (day or {}).get("displayEditEndWorkingTime") or ""
-        if got_start != eff_new_start or got_end != new_end_time:
+        if got_start != eff_new_start or (new_end_time and got_end != new_end_time):
             raise RuntimeError(
                 f"Submit returned Ok but edit times not reflected "
                 f"(want {eff_new_start}->{new_end_time}, got {got_start!r}->{got_end!r}); "
